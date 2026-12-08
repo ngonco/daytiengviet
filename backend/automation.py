@@ -197,21 +197,53 @@ def scan(force=False,at=None):
     finally:SCAN_LOCK.release()
 
 
+def _has_source(row):
+    if Path(row['source']).is_file():
+        return True
+    pid=row.get('project_id')
+    if not pid:return False
+    try:
+        project=store.read(pid)
+        return bool(project.get('source_file')) and (store.folder(pid)/project['source_file']).is_file()
+    except (KeyError,ValueError,store.TrashedProject,OSError):
+        return False
+
+
 def retry(code):
     with store.LOCK:
         row=get(code)
-        if row['state'] not in ['failed','needs_attention','cancelled']:raise ValueError('Nguồn này chưa cần thử lại.')
+        if row['state'] not in ['failed','needs_attention','cancelled','retry_wait']:raise ValueError('Nguồn này chưa cần thử lại.')
         row.update(state='waiting',attempts=0,error=None,retry_at=0)
         return put(row)
+
+
+def retry_all():
+    with store.LOCK:
+        retried=0
+        skipped_missing=0
+        for row in items():
+            if row['state'] not in ['failed','needs_attention','cancelled','retry_wait']:
+                continue
+            if not _has_source(row):
+                skipped_missing+=1
+                continue
+            row.update(state='waiting',attempts=0,error=None,retry_at=0)
+            put(row)
+            retried+=1
+        cfg=config()
+        if retried and not cfg['enabled'] and cfg.get('folder'):
+            configure(enabled=True,message='Đang chạy tuần tự từng video đến khi tạo nháp xong.')
+        return {'retried':retried,'skipped_missing':skipped_missing}
 
 
 def dispatch():
     if not config()['enabled']:return
     with store.LOCK:
         if any(j['status'] in ACTIVE for j in store.jobs()):return
-        pending=sorted([r for r in items() if r['state'] in ['waiting','retry_wait'] and r.get('retry_at',0)<=time.time()],key=lambda r:r['created_at'])
+        pending=sorted([r for r in items() if r['state'] in ['waiting','retry_wait']],key=lambda r:r['created_at'])
         if not pending:return
         row=pending[0]
+        if row.get('retry_at',0)>time.time():return
         try:
             if is_output(row['hash']):
                 row.update(state='done',message='Bỏ qua file do VietCut xuất.');put(row);return
@@ -316,10 +348,10 @@ def _publish(project,context,row,save,code):
 
 
 def failure(row,exc):
-    from .providers import ProviderError
+    from .providers import ProviderError,TRANSIENT_HTTP_STATUSES
     from .media import Cancelled
     attempts=row.get('attempts',0)
-    transient=isinstance(exc,(OSError,TimeoutError)) or isinstance(exc,ProviderError) and exc.status in [None,408,429,500,502,503,504]
+    transient=isinstance(exc,(OSError,TimeoutError)) or isinstance(exc,ProviderError) and exc.status in [None,*TRANSIENT_HTTP_STATUSES]
     attention=isinstance(exc,ProviderError) and not transient or any(word in str(exc).lower() for word in ['gpu','mô hình','chưa điền','chưa sẵn sàng'])
     state='cancelled' if isinstance(exc,Cancelled) else 'needs_attention' if attention else 'retry_wait' if transient and attempts<2 else 'failed'
     row.update(state=state,error=str(exc)[:1000],attempts=attempts+1,retry_at=time.time()+(30 if attempts==0 else 120))

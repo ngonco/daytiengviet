@@ -216,6 +216,12 @@ def automation_retry(code:str):
     from .automation import retry
     return retry(code)
 
+@app.post('/api/automation/retry-all')
+def automation_retry_all():
+    from .automation import retry_all,snapshot
+    result=retry_all()
+    return {**result,**snapshot()}
+
 @app.patch('/api/projects/{project_id}/title')
 def project_title(project_id:str,body:ProjectTitle):
     idle(project_id)

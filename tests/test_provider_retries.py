@@ -60,6 +60,19 @@ class ProviderRetryTests(unittest.TestCase):
         self.assertIs(request('POST','https://example.invalid','Vilao',self.context),response)
         self.assertEqual(self.client.request.call_count,3)
 
+    def test_http_423_retries_and_classifies_as_transient_retry_wait(self):
+        response=httpx.Response(200,json={'ok':True})
+        self.client.request.side_effect=[httpx.Response(423),response]
+        self.assertIs(request('POST','https://example.invalid','Vilao',self.context),response)
+        self.assertEqual(self.client.request.call_count,2)
+        self.client.request.reset_mock();self.client.request.side_effect=None;self.client.request.return_value=httpx.Response(423)
+        with self.assertRaises(ProviderError) as caught:request('POST','https://example.invalid','Vilao',self.context)
+        self.assertEqual(caught.exception.status,423)
+        self.assertEqual(self.client.request.call_count,3)
+        row={'attempts':0}
+        with patch('backend.automation.put'),patch('backend.automation.time.time',return_value=100):failure(row,caught.exception)
+        self.assertEqual(row['state'],'retry_wait');self.assertEqual(row['retry_at'],130)
+
     def test_stt_resume_keeps_source_and_reuses_committed_response(self):
         with TemporaryDirectory() as tmp:
             folder=Path(tmp);(folder/'audio').mkdir();(folder/'source.mp4').write_bytes(b'original source')

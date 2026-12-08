@@ -13,6 +13,7 @@ from .media import ffmpeg
 from .timeline import cue_words, validate_plan
 
 PROVIDER_RETRY_VERSION = 1
+TRANSIENT_HTTP_STATUSES = [408, 423, 429, 500, 502, 503, 504]
 TRANSIENT_TRANSPORT_ERRORS = (
     httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError,
 )
@@ -20,7 +21,7 @@ TRANSIENT_TRANSPORT_ERRORS = (
 class ProviderError(RuntimeError):
     def __init__(self, provider, status=None, detail=''):
         self.provider, self.status = provider, status
-        explanations = {401: 'Key không hợp lệ hoặc đã hết hạn.', 403: 'Key chưa được cấp quyền cho dịch vụ/model.', 404: 'Không tìm thấy endpoint hoặc model.', 413: 'Dữ liệu gửi quá lớn.', 429: 'Đã chạm hạn mức hoặc hết số dư.', 400: 'Dịch vụ từ chối định dạng yêu cầu.', 422: 'Dịch vụ không hỗ trợ dữ liệu yêu cầu.'}
+        explanations = {401: 'Key không hợp lệ hoặc đã hết hạn.', 403: 'Key chưa được cấp quyền cho dịch vụ/model.', 404: 'Không tìm thấy endpoint hoặc model.', 413: 'Dữ liệu gửi quá lớn.', 423: 'Dịch vụ tạm khóa hoặc đang bận (423).', 429: 'Đã chạm hạn mức hoặc hết số dư.', 400: 'Dịch vụ từ chối định dạng yêu cầu.', 422: 'Dịch vụ không hỗ trợ dữ liệu yêu cầu.'}
         super().__init__(f'{provider}: ' + (explanations.get(status, f'Dịch vụ đang gặp lỗi ({status}).') if status else detail or 'Không kết nối được dịch vụ. Hãy kiểm tra mạng.'))
 
 def request(method, url, provider, context=None, **kwargs):
@@ -32,7 +33,7 @@ def request(method, url, provider, context=None, **kwargs):
                 response = client.request(method, url, **kwargs)
             if response.is_success:
                 return response
-            if response.status_code not in [408, 429, 500, 502, 503, 504] or attempt == 2:
+            if response.status_code not in TRANSIENT_HTTP_STATUSES or attempt == 2:
                 raise ProviderError(provider, response.status_code)
         except TRANSIENT_TRANSPORT_ERRORS:
             if attempt == 2:

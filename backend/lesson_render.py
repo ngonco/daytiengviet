@@ -9,7 +9,15 @@ from .media import ffmpeg
 from .store import atomic_json
 from .templates import geometry,signature,make_frame,make_lesson_layers,make_photo_tile,rounded_mask,speaker_transform,speaker_filter,font,fit_text,subtitle_region,subtitle_position
 
-LESSON_RENDER_VERSION=11
+LESSON_RENDER_VERSION=12
+
+def _png_stream(input_index,duration,pixel_format='rgba',start_at=0.0,extra=''):
+    # Decode a single PNG once and clone in RAM instead of -loop 1 infinite demuxer streams,
+    # which can deadlock FFmpeg framesync across many overlay inputs.
+    dur=max(1/30,float(duration))
+    shift=f',setpts=PTS+{start_at}/TB' if start_at else ''
+    tail=f',{extra}' if extra else ''
+    return f'[{input_index}:v]loop=loop=-1:size=1:start=0,setpts=N/(30*TB),trim=duration={dur},format={pixel_format}{tail}{shift}'
 
 def digest(value):
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:24]
@@ -136,13 +144,13 @@ def render_lessons(project,plan,transcript,context,preview=True):
         page_labels=[]
         if not animate:
             for j,lesson in enumerate(local_lessons):
-                args+=['-loop','1','-framerate','30','-i',page_paths[lesson['id']]]
+                args+=['-i',page_paths[lesson['id']]]
                 a=max(0,lesson['output_start']-start)
                 if j==0:
-                    filters.append(f'[{next_input}:v]format=rgba[page0]')
+                    filters.append(_png_stream(next_input,length)+'[page0]')
                 else:
-                    filters.append(f'[{next_input}:v]format=rgba,fade=t=in:st={a}:d=0.15:alpha=1[pagein{j}]')
-                    filters.append(f"[page{j-1}][pagein{j}]overlay=0:0:enable='gte(t,{a})'[page{j}]")
+                    filters.append(_png_stream(next_input,max(1/30,length-a),start_at=a,extra='fade=t=in:st=0:d=0.15:alpha=1')+f'[pagein{j}]')
+                    filters.append(f"[page{j-1}][pagein{j}]overlay=0:0:enable='gte(t,{a})':eof_action=pass[page{j}]")
                 page_labels.append(f'page{j}');next_input+=1
         else:
             local_slots=[s for s in photo_slots if s['end']>start and s['start']<end]
@@ -162,44 +170,49 @@ def render_lessons(project,plan,transcript,context,preview=True):
                 filters.append(f"[{ph_cur}][phclip{k}]overlay=0:0:enable='gte(t,{sa})'[ph{k}]")
                 ph_cur=f'ph{k}';next_input+=1
             filters.append(f'color=c=0xF7F3EB:s={w}x{h}:r=30:d={length},format=rgba[bg0]')
-            filters.append(f'[bg0][{ph_cur}]overlay={px}:{py}[bgph]')
-            args+=['-loop','1','-framerate','30','-i',layer_paths[local_lessons[0]['id']]['base']]
-            filters.append(f'[bgph][{next_input}:v]overlay=0:0[pagebase]')
+            filters.append(f'[bg0][{ph_cur}]overlay={px}:{py}:eof_action=pass[bgph]')
+            args+=['-i',layer_paths[local_lessons[0]['id']]['base']]
+            filters.append(_png_stream(next_input,length)+'[base_s]')
+            filters.append(f'[bgph][base_s]overlay=0:0:eof_action=pass[pagebase]')
             next_input+=1;cur_page='pagebase'
             slide_px=max(8,round(18*g['scale']))
             for j,lesson in enumerate(local_lessons):
                 lp=layer_paths[lesson['id']]
                 la=lesson['output_start']-start;lb=min(end,lesson['output_end'])-start
-                en_expr=f"gte(t,{max(0,la)})*lt(t,{lb})"
+                sa=max(0,la);ldur=max(1/30,lb-sa)
+                en_expr=f"gte(t,{sa})*lt(t,{lb})"
                 for idx_l,(lname,delay) in enumerate([('vi',0.0),('en',0.14),('chunks',0.28)]):
                     if lname not in lp:continue
-                    args+=['-loop','1','-framerate','30','-i',lp[lname]]
+                    args+=['-i',lp[lname]]
                     if la>=0:
                         st=la+delay
-                        filters.append(f"[{next_input}:v]format=rgba,fade=t=in:st={st}:d=0.28:alpha=1[txt_{j}_{idx_l}]")
-                        filters.append(f"[{cur_page}][txt_{j}_{idx_l}]overlay=x=0:y='round({slide_px}*(1-min(1,max(0,(t-{st})/0.28))))':enable='{en_expr}'[pg_{j}_{idx_l}]")
+                        filters.append(_png_stream(next_input,ldur,start_at=sa,extra=f'fade=t=in:st={delay}:d=0.28:alpha=1')+f'[txt_{j}_{idx_l}]')
+                        filters.append(f"[{cur_page}][txt_{j}_{idx_l}]overlay=x=0:y='round({slide_px}*(1-min(1,max(0,(t-{st})/0.28))))':enable='{en_expr}':eof_action=pass[pg_{j}_{idx_l}]")
                     else:
-                        filters.append(f"[{cur_page}][{next_input}:v]overlay=0:0:enable='{en_expr}'[pg_{j}_{idx_l}]")
+                        filters.append(_png_stream(next_input,ldur)+f'[txt_{j}_{idx_l}]')
+                        filters.append(f"[{cur_page}][txt_{j}_{idx_l}]overlay=0:0:enable='{en_expr}':eof_action=pass[pg_{j}_{idx_l}]")
                     cur_page=f'pg_{j}_{idx_l}';next_input+=1
             page_labels.append(cur_page)
-        args+=['-loop','1','-framerate','30','-i',mask_path]
-        filters+=[f'[{next_input}:v]format=gray[mask]','[actor][mask]alphamerge[speaker]',f'[{page_labels[-1]}][speaker]overlay={sx}:{sy}:eof_action=pass[composed]']
+        args+=['-i',mask_path]
+        filters+=[_png_stream(next_input,length,'gray')+'[mask]','[actor][mask]alphamerge[speaker]',f'[{page_labels[-1]}][speaker]overlay={sx}:{sy}:eof_action=pass[composed]']
         next_input+=1;current='composed'
         for j,caption in enumerate(local_captions):
             key=digest({'vi':caption['vi'],'en':caption['en'],'size':[w,h],'geometry':g,'theme':theme})
             path=tile_dir/(key+'-sub.png')
             if not path.exists():subtitle_image(caption,w,h,path,project['options'])
             with Image.open(path) as im:tw,th=im.size
-            args+=['-loop','1','-framerate','30','-i',path]
+            args+=['-i',path]
             a=max(0,caption['output_start']-start);b=min(end,caption['output_end'])-start
+            sub_dur=max(1/30,b-a)
             subx,suby=subtitle_position(w,h,tw,th,project['options'])
             if not animate:
-                filters.append(f"[{current}][{next_input}:v]overlay={subx}:{suby}:enable='gte(t,{a})*lt(t,{b})'[sub{j}]")
+                filters.append(_png_stream(next_input,sub_dur,start_at=a)+f'[subin{j}]')
+                filters.append(f"[{current}][subin{j}]overlay={subx}:{suby}:enable='gte(t,{a})*lt(t,{b})':eof_action=pass[sub{j}]")
             else:
                 sub_slide=max(4,round(8*g['scale']))
-                out_st=max(a,b-0.12)
-                filters.append(f"[{next_input}:v]format=rgba,fade=t=in:st={a}:d=0.15:alpha=1,fade=t=out:st={out_st}:d=0.12:alpha=1[subin{j}]")
-                filters.append(f"[{current}][subin{j}]overlay=x={subx}:y='{suby}+round({sub_slide}*(1-min(1,max(0,(t-{a})/0.15))))':enable='gte(t,{a})*lt(t,{b})'[sub{j}]")
+                out_st=max(0,sub_dur-0.12)
+                filters.append(_png_stream(next_input,sub_dur,start_at=a,extra=f'fade=t=in:st=0:d=0.15:alpha=1,fade=t=out:st={out_st}:d=0.12:alpha=1')+f'[subin{j}]')
+                filters.append(f"[{current}][subin{j}]overlay=x={subx}:y='{suby}+round({sub_slide}*(1-min(1,max(0,(t-{a})/0.15))))':enable='gte(t,{a})*lt(t,{b})':eof_action=pass[sub{j}]")
             current=f'sub{j}';next_input+=1
         ffmpeg(['-filter_complex_threads','1',*args,'-filter_complex',';'.join(filters),'-map',f'[{current}]','-map','[audio]','-t',length,'-c:v','libx264','-preset','veryfast' if preview else 'fast','-crf','25' if preview else '20','-pix_fmt','yuv420p','-c:a','pcm_s16le','-ar','48000',chunk],context)
         atomic_json(cache/'complete.json',{'duration':length})

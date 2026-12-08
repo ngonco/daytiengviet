@@ -70,4 +70,19 @@ class LessonRenderTests(unittest.TestCase):
                 diff=ImageChops.difference(a.crop((x+20,y+20,x+w-20,y+h-20)),b.crop((x+20,y+20,x+w-20,y+h-20)))
                 self.assertGreater(sum(ImageStat.Stat(diff).mean)/3,30)
 
+    def test_animated_render_with_many_subtitles_completes_without_stall(self):
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp);(folder/'assets').mkdir()
+            Image.new('RGB',(400,300),'#2a8c55').save(folder/'assets/p1.jpg')
+            Image.new('RGB',(400,300),'#c85232').save(folder/'assets/p2.jpg')
+            ffmpeg(['-f','lavfi','-i','testsrc2=size=320x180:rate=30','-f','lavfi','-i','sine=frequency=330:sample_rate=48000','-t','8','-c:v','libx264','-c:a','aac',folder/'source.mp4'])
+            project={'metadata':{'duration':8,'width':320,'height':180},'options':{'ratio':'9:16','layout_mode':'lesson','portrait_layout':'circle','animate_media':True,'photo_interval':3.0,'subtitles':'bilingual','sfx':False},'source_file':'source.mp4','assets':{'p1':{'file':'p1.jpg'},'p2':{'file':'p2.jpg'}},'revision':1,'frames':[]}
+            captions=[{'id':f'c{i}','start':i*1.0,'end':(i+1)*1.0,'vi':f'Câu {i+1}','en':f'Line {i+1}'} for i in range(8)]
+            plan={'schema_version':2,'lessons':[{'id':'l','start':0,'end':8,'vi':'Xin chào','en':'Hello','chunks':[{'vi':'Chào','en':'Hi'}],'asset_id':'p1','photo_candidates':['p1','p2']}],'captions':captions,'cuts':[],'visuals':[]}
+            result=render(project,plan,{},Context(folder),True)
+            output=folder/result['file']
+            self.assertTrue(output.is_file())
+            data=json.loads(subprocess.run([binary('ffprobe'),'-v','error','-show_format','-of','json',str(output)],check=True,capture_output=True).stdout)
+            self.assertAlmostEqual(float(data['format']['duration']),8,delta=.15)
+
 if __name__=='__main__':unittest.main()
