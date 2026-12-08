@@ -243,3 +243,42 @@ test('busy/in-flight save blocks deletion and server refusal retains active proj
  assert.equal(m.state.project.trashed,undefined);assert.equal(m.state.projects.length,1);assert.equal(m.state.draft,draft);
  assert.match(m.state.error,/tác vụ/);assert.equal(api.storage.get('vietcut-project'),'synthetic');
 });
+
+const tabButton=(tree,label)=>tree.find(n=>n.type==='button'&&n.props.role==='tab'&&text(n).includes(label));
+test('switching to background & settings tab pauses playback, exposes MattingPanel/options/notes and shared save',async t=>{
+ const api=pendingApi(t),m=setup();m.state.playing=true;
+ let paused=0,tree=m.render();
+ tree.find(n=>n.type==='video').props.ref({currentTime:1,pause(){paused++}});
+ assert.equal(tabButton(tree,'Dựng & Timeline').props['aria-selected'],true);
+ assert.equal(tree.find(n=>n.type?.name==='MattingPanel'),undefined);
+
+ tabButton(tree,'Nền video & Cấu hình').props.onClick();
+ tree=m.render();
+ assert.equal(paused,1);assert.equal(m.state.playing,false);assert.equal(m.state.studioTab,'settings');
+ assert.equal(tabButton(tree,'Nền video & Cấu hình').props['aria-selected'],true);
+ assert.equal(tree.find(n=>typeof n.props.onCutOutput==='function'),undefined);
+ const matting=tree.find(n=>n.type?.name==='MattingPanel');assert.ok(matting);
+ assert.ok(tree.find(n=>n.props.className==='bottom-grid'));
+ assert.ok(tree.find(n=>n.type==='button'&&n.props.onClick?.name==='save'));
+
+ matting.props.onChange({enabled:true,device:'cuda',soften:.6,contract:0,strokes:[]});
+ tree=m.render();
+ assert.equal(m.state.dirty,true);assert.equal(m.state.options.background_removal.enabled,true);
+ assert.match(text(tabButton(tree,'Nền video & Cấu hình')),/Xoá nền/);
+
+ const saveClick=tree.find(n=>n.type==='button'&&n.props.onClick?.name==='save').props.onClick();
+ api.complete(0,m.state.project);await saveClick;
+ assert.equal(m.state.dirty,false);assert.equal(api.requests[0].body.options.background_removal.enabled,true);
+});
+
+test('clicking a transcript warning timestamp in settings tab returns to timeline tab and seeks source video',()=>{
+ const m=setup();
+ m.state.project={...m.state.project,transcript:{warnings:[{start:3.5,message:'Check audio'}]}};
+ m.state.studioTab='settings';
+ let tree=m.render();
+ const warningButton=tree.find(n=>n.type==='p'&&n.props.className==='warning-note').props.children.flat().find(n=>n?.type==='button');
+ assert.ok(warningButton);
+ warningButton.props.onClick();
+ tree=m.render();
+ assert.equal(m.state.studioTab,'timeline');assert.equal(m.state.mode,'source');assert.equal(m.state.current,3.5);assert.equal(m.state.sourceSeek,3.5);
+});

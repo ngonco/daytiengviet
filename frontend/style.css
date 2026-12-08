@@ -47,7 +47,7 @@
 @media(max-width:1200px){.assembly-workspace{grid-template-columns:minmax(210px,.8fr) minmax(0,1.8fr)}.assembly-workspace>.properties-panel{grid-column:1/-1;grid-row:2;max-height:none}}
 @media(max-width:760px){.assembly-workspace{display:flex;flex-direction:column}.assembly-workspace>.panel{width:100%}.assembly-workspace>.preview-panel{order:-1}.assembly-workspace>.content-panel{max-height:380px}}
 /* Preview and manual cuts share one viewport. Side panels never displace the timeline. */
-.editing-dock{height:calc(100dvh - 56px);min-height:510px;display:grid;grid-template-rows:minmax(260px,1fr) 186px;gap:6px;position:sticky;top:6px;z-index:3;background:var(--bg,#101713);margin:6px 0 20px}
+.editing-dock{height:calc(100dvh - 120px);min-height:480px;display:grid;grid-template-rows:minmax(240px,1fr) 186px;gap:6px;position:relative;background:var(--bg,#101713);margin:8px 0 20px}
 .compact-workspace{height:100%;min-height:0;position:relative;display:grid!important;grid-template-columns:1fr!important;grid-template-rows:auto minmax(0,1fr);gap:4px}
 .workspace-tools{grid-column:1/-1;display:flex;gap:6px;align-items:center;flex-wrap:wrap}.workspace-tools button{padding:5px 9px;font-size:11px}
 .inline-select{display:inline-flex;flex-direction:row;align-items:center;gap:5px;font-size:11px;color:#b9c2b3}.inline-select select{width:auto;padding:4px 8px;font-size:11px}
@@ -60,7 +60,7 @@
 .editing-dock .manual-timeline{resize:none;min-height:0;height:100%;overflow:hidden;padding:6px 10px;margin:0;display:flex;flex-direction:column}
 .editing-dock .cut-timeline-heading{margin:0;font-size:11px;display:flex;align-items:center;gap:10px}.editing-dock .cut-timeline-heading .inline-popover{margin-left:auto}.inline-error{margin:0;font-size:10px}.editing-dock .cut-tools{margin:4px 0;gap:4px;flex-wrap:nowrap;overflow-x:auto}.editing-dock .cut-tools button,.editing-dock .cut-markers button{padding:3px 7px;font-size:10px;flex-shrink:0}.editing-dock .cut-tools label{display:inline-flex;flex-direction:row;align-items:center;gap:4px;min-width:0;max-width:none;font-size:10px;white-space:nowrap}.silence-duration input{width:48px!important;padding:3px 5px!important}.zoom-control input{width:76px!important}
 .editing-dock .cut-timeline-scroll{flex:1;min-height:0}.editing-dock .assembly-track{height:52px}.editing-dock .assembly-waveform{height:20px}.editing-dock .cut-ruler{height:20px}.editing-dock .cut-markers{margin:0 0 6px;gap:6px;align-items:end;display:flex;flex-wrap:wrap}.editing-dock .cut-markers label{display:flex;align-items:center;gap:4px;font-size:10px}.editing-dock .cut-markers input{width:82px;padding:3px}.editing-dock .cut-help{font-size:10px}.timeline-extra{font-size:10px}
-@media(max-height:700px){.editing-dock{height:calc(100dvh - 20px);min-height:460px;grid-template-rows:minmax(180px,1fr) 172px}}
+@media(max-height:700px){.editing-dock{height:calc(100dvh - 76px);min-height:430px;grid-template-rows:minmax(180px,1fr) 172px}}
 
 /* Explicit uniform fit: CSS max-height must never squash the composed scene. */
 .live-surface{max-width:none;max-height:none;flex:none}
@@ -91,3 +91,13 @@
 .photo-hotspot:hover span,.photo-hotspot:focus-visible span{opacity:1}
 .photo-hotspot:disabled{pointer-events:none}
 @media(hover:none){.photo-hotspot span{opacity:1}}
+.studio-tabbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 12px;margin:10px 0 8px}
+.studio-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.studio-tabs button{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:7px;font-size:11px;font-weight:600;color:#93a585;border:1px solid transparent}
+.studio-tabs button:hover{background:#212c1f;color:#d6e4c8}
+.studio-tabs button.on{background:#293923;color:#d5efb7;border-color:#536b42}
+.tab-badge{font-size:9px;padding:2px 6px;border-radius:999px;background:#374f2b;color:#c7ed9a}
+.studio-shared-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}
+.studio-shared-actions button{padding:6px 11px;font-size:11px}
+.studio-settings-tab{margin-top:8px}
+.studio-settings-tab>.matting-panel{margin-top:0}
