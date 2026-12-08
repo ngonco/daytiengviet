@@ -129,6 +129,19 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(body['skipped_missing'],0)
         self.assertTrue(body['config']['enabled'])
         self.assertEqual(body['counts']['waiting'],1)
+    def test_missing_source_fails_immediately_without_blocking_next_video(self):
+        missing=self.source/'deleted.mp4';missing.write_bytes(b'gone');h_missing=automation.digest(missing);missing.unlink()
+        good=self.input('good.mp4',b'good');h_good=automation.digest(good)
+        automation.put({'hash':h_missing,'source':str(missing),'state':'retry_wait','attempts':1,'retry_at':9999999999,'created_at':'2026-01-01T00:00:01+00:00'})
+        automation.put({'hash':h_good,'source':str(good),'state':'waiting','attempts':0,'retry_at':0,'created_at':'2026-01-01T00:00:02+00:00'})
+        automation.configure(enabled=True)
+        with patch('backend.automation.probe',return_value={'duration':10}),patch('backend.app.probe',return_value={'duration':10,'width':320,'height':180}):
+            automation.dispatch()
+        self.assertEqual(automation.get(h_missing)['state'],'failed')
+        self.assertEqual(automation.get(h_good)['state'],'running')
+        with self.assertRaises(ValueError):automation.retry(h_missing)
+        snap=automation.snapshot()
+        self.assertEqual(snap['retryable_count'],0)
     def project(self):
         pid='a'*16;folder=store.folder(pid);(folder/'source.mp4').write_bytes(b'original');(folder/'result.mp4').write_bytes(b'finished')
         p={'id':pid,'source_file':'source.mp4','title':'Bài học tiếng Việt','options':Options(layout_mode='lesson').model_dump(),'metadata':{'duration':10},'plan':{'lessons':[{'vi':'Có'}],'cuts':[]},'revision':1,'export':{'file':'result.mp4','duration':10,'digest':'cached'},'created_at':store.now()}

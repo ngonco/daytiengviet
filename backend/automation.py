@@ -99,12 +99,16 @@ def is_output(code):
 
 def snapshot():
     rows=items()
+    retryable=0
     for row in rows:
         if row.get('job_id'):
             job=store.job_read(row['job_id'])
             if job:row.update(progress=job['progress'],message=job['message'])
+        can_retry=row['state'] in ['failed','needs_attention','cancelled','retry_wait'] and _has_source(row)
+        row['can_retry']=can_retry
+        if can_retry:retryable+=1
     cfg=config()
-    return {'config':{key:cfg.get(key) for key in ['folder','enabled','message','remove_background','auto_delete_days','youtube_publish_hour']},'items':rows[:300],'counts':{state:sum(r['state']==state for r in rows) for state in ['waiting','running','retry_wait','done','failed','needs_attention','cancelled']}}
+    return {'config':{key:cfg.get(key) for key in ['folder','enabled','message','remove_background','auto_delete_days','youtube_publish_hour']},'items':rows[:300],'counts':{state:sum(r['state']==state for r in rows) for state in ['waiting','running','retry_wait','done','failed','needs_attention','cancelled']},'retryable_count':retryable}
 
 
 def native_folder():
@@ -213,6 +217,7 @@ def retry(code):
     with store.LOCK:
         row=get(code)
         if row['state'] not in ['failed','needs_attention','cancelled','retry_wait']:raise ValueError('Nguồn này chưa cần thử lại.')
+        if not _has_source(row):raise ValueError('File gốc không còn tồn tại trên máy.')
         row.update(state='waiting',attempts=0,error=None,retry_at=0)
         return put(row)
 
@@ -241,49 +246,51 @@ def dispatch():
     with store.LOCK:
         if any(j['status'] in ACTIVE for j in store.jobs()):return
         pending=sorted([r for r in items() if r['state'] in ['waiting','retry_wait']],key=lambda r:r['created_at'])
-        if not pending:return
-        row=pending[0]
-        if row.get('retry_at',0)>time.time():return
-        try:
+        for row in pending:
             if is_output(row['hash']):
-                row.update(state='done',message='Bỏ qua file do VietCut xuất.');put(row);return
-            project=None
-            if row.get('project_id'):
-                try:project=store.read(row['project_id'])
-                except (KeyError,store.TrashedProject):pass
-            if not project:
-                # A matching incomplete lesson project can resume its saved work.
-                indexed=config().get('indexed',{})
-                for candidate in store.listing():
-                    opts=candidate.get('options',{});bg=opts.get('background_removal',{})
-                    expected='9:16' if candidate['metadata']['duration']<=90 else '16:9'
-                    if candidate.get('diagnostic') or opts.get('layout_mode')!='lesson' or opts.get('ratio')!=expected or opts.get('subtitles')!='bilingual' or bool(bg.get('enabled'))!=bool(config().get('remove_background',False)) or bg.get('enabled') and bg.get('device','cuda')!='cuda':continue
-                    path=store.data_root()/'projects'/candidate['id']/candidate['source_file']
-                    entry=indexed.get(candidate['id'],{})
-                    if not path.is_file():continue
-                    code=entry.get('hash') if isinstance(entry,dict) and entry.get('signature',[None])[0]==signature(path) else digest(path)
-                    if code==row['hash']:project=candidate;break
-            request={'automation_hash':row['hash']}
-            if project:
-                row['project_id']=project['id']
-                if project.get('plan') and project.get('preview'):
-                    row.update(state='done',error=None,message='Đã dựng bản nháp, chờ duyệt');put(row);return
-                job=store.job_create(project['id'],'pipeline',request)
-            else:
-                from .app import create,Options
-                source=Path(row['source']);before=signature(source)
-                if digest(source)!=row['hash'] or signature(source)!=before:raise ValueError('Source đã thay đổi; chờ lần quét mới.')
-                meta=probe(source);pid=store.uid();folder=store.folder(pid);copy=folder/('incoming'+source.suffix.lower())
-                shutil.copy2(source,copy)
-                if signature(source)!=before or digest(copy)!=row['hash']:
-                    copy.unlink(missing_ok=True);raise ValueError('Source đang thay đổi; hãy thử lại khi chép xong.')
-                # Persist ownership before creation so recovery cannot create duplicate projects.
-                row['project_id']=pid;put(row)
-                project=create(copy,'',Options(ratio='9:16' if meta['duration']<=90 else '16:9',layout_mode='lesson',landscape_layout='circle',subtitles='bilingual',background_removal={'enabled':bool(config().get('remove_background',False)),'device':'cuda'},video_frames={'9:16':{},'16:9':{}}),pid,True,request)
-                store.update(pid,original_name=source.name,auto_created=True)
-                job=store.jobs(pid)[0]
-            row.update(state='running',job_id=job['id'],error=None);put(row)
-        except Exception as exc:failure(row,exc)
+                row.update(state='done',message='Bỏ qua file do VietCut xuất.');put(row);continue
+            if not _has_source(row):
+                row.update(state='failed',error=f"Không tìm thấy file gốc trên máy: {row['source']}",retry_at=0);put(row);continue
+            if row.get('retry_at',0)>time.time():return
+            try:
+                project=None
+                if row.get('project_id'):
+                    try:project=store.read(row['project_id'])
+                    except (KeyError,store.TrashedProject):pass
+                if not project:
+                    # A matching incomplete lesson project can resume its saved work.
+                    indexed=config().get('indexed',{})
+                    for candidate in store.listing():
+                        opts=candidate.get('options',{});bg=opts.get('background_removal',{})
+                        expected='9:16' if candidate['metadata']['duration']<=90 else '16:9'
+                        if candidate.get('diagnostic') or opts.get('layout_mode')!='lesson' or opts.get('ratio')!=expected or opts.get('subtitles')!='bilingual' or bool(bg.get('enabled'))!=bool(config().get('remove_background',False)) or bg.get('enabled') and bg.get('device','cuda')!='cuda':continue
+                        path=store.data_root()/'projects'/candidate['id']/candidate['source_file']
+                        entry=indexed.get(candidate['id'],{})
+                        if not path.is_file():continue
+                        code=entry.get('hash') if isinstance(entry,dict) and entry.get('signature',[None])[0]==signature(path) else digest(path)
+                        if code==row['hash']:project=candidate;break
+                request={'automation_hash':row['hash']}
+                if project:
+                    row['project_id']=project['id']
+                    if project.get('plan') and project.get('preview'):
+                        row.update(state='done',error=None,message='Đã dựng bản nháp, chờ duyệt');put(row);return
+                    job=store.job_create(project['id'],'pipeline',request)
+                else:
+                    from .app import create,Options
+                    source=Path(row['source']);before=signature(source)
+                    if digest(source)!=row['hash'] or signature(source)!=before:raise ValueError('Source đã thay đổi; chờ lần quét mới.')
+                    meta=probe(source);pid=store.uid();folder=store.folder(pid);copy=folder/('incoming'+source.suffix.lower())
+                    shutil.copy2(source,copy)
+                    if signature(source)!=before or digest(copy)!=row['hash']:
+                        copy.unlink(missing_ok=True);raise ValueError('Source đang thay đổi; hãy thử lại khi chép xong.')
+                    # Persist ownership before creation so recovery cannot create duplicate projects.
+                    row['project_id']=pid;put(row)
+                    project=create(copy,'',Options(ratio='9:16' if meta['duration']<=90 else '16:9',layout_mode='lesson',landscape_layout='circle',subtitles='bilingual',background_removal={'enabled':bool(config().get('remove_background',False)),'device':'cuda'},video_frames={'9:16':{},'16:9':{}}),pid,True,request)
+                    store.update(pid,original_name=source.name,auto_created=True)
+                    job=store.jobs(pid)[0]
+                row.update(state='running',job_id=job['id'],error=None);put(row)
+            except Exception as exc:failure(row,exc)
+            return
 
 
 def mark_draft_ready(code):
@@ -351,7 +358,7 @@ def failure(row,exc):
     from .providers import ProviderError,TRANSIENT_HTTP_STATUSES
     from .media import Cancelled
     attempts=row.get('attempts',0)
-    transient=isinstance(exc,(OSError,TimeoutError)) or isinstance(exc,ProviderError) and exc.status in [None,*TRANSIENT_HTTP_STATUSES]
+    transient=(isinstance(exc,(OSError,TimeoutError)) and not isinstance(exc,FileNotFoundError)) or isinstance(exc,ProviderError) and exc.status in [None,*TRANSIENT_HTTP_STATUSES]
     attention=isinstance(exc,ProviderError) and not transient or any(word in str(exc).lower() for word in ['gpu','mô hình','chưa điền','chưa sẵn sàng'])
     state='cancelled' if isinstance(exc,Cancelled) else 'needs_attention' if attention else 'retry_wait' if transient and attempts<2 else 'failed'
     row.update(state=state,error=str(exc)[:1000],attempts=attempts+1,retry_at=time.time()+(30 if attempts==0 else 120))
