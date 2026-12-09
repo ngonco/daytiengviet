@@ -18,9 +18,11 @@ export default function LivePreview({onPhotoSearch,controllerRef,seekRequest,onO
  const [stageSize,setStageSize]=useState({width:0,height:0});
  useLayoutEffect(()=>{const el=stageRef.current;if(!el)return;const observer=new ResizeObserver(entries=>{const rect=entries[0].contentRect;setStageSize({width:rect.width,height:rect.height})});observer.observe(el);return()=>observer.disconnect()},[]);
  const [scene,setScene]=useState<Scene|null>(null),[error,setError]=useState(''),[time,setTime]=useState(initialSource),[playing,setPlaying]=useState(false);
+ const [frameOpen,setFrameOpen]=useState(false);
  const [audioStatus,setAudioStatus]=useState(''),[audioError,setAudioError]=useState('');
  const timeRef=useRef(initialSource),autoAttempt=useRef(''),lastRequestCue=useRef(''),appliedSeek=useRef<number|null>(null);
- const drag=useRef<{px:number;py:number;width:number;height:number;frame:VideoFrame}|null>(null);
+ const speakerRef=useRef<HTMLDivElement>(null);
+ const drag=useRef<{px:number;py:number;width:number;height:number;frame:VideoFrame;moved:boolean}|null>(null);
  const assembly=keepSpans(project.metadata.duration,plan.cuts,plan.pauses||[]),hasPauses=!!plan.pauses?.length;
  const [outCursor,setOutCursor]=useState(initialOutput);
  const activePause=hasPauses&&assembly.find(s=>s.kind==='pause'&&outCursor>=s.output_start&&outCursor<s.output_end);
@@ -32,7 +34,7 @@ export default function LivePreview({onPhotoSearch,controllerRef,seekRequest,onO
   const r=await fetch(`/api/projects/${project.id}/preview-scene`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
   const result=await r.json();if(!r.ok)throw new Error(typeof result.detail==='string'?result.detail:'Nội dung chưa hợp lệ để xem trước.');return result;
  },result=>{setScene(result);setError('')},e=>setError((e as Error).message)),[project.id]);
- useEffect(()=>{setTime(initialSource);timeRef.current=initialSource;setScene(null);autoAttempt.current=''},[project.id]);
+ useEffect(()=>{setTime(initialSource);timeRef.current=initialSource;setScene(null);setFrameOpen(false);autoAttempt.current=''},[project.id]);
  useEffect(()=>{
   const cue=(lesson?.id||'')+'/'+(caption?.id||'');
   requests.update(JSON.parse(packet),cue!==lastRequestCue.current?0:100);lastRequestCue.current=cue;
@@ -59,7 +61,7 @@ export default function LivePreview({onPhotoSearch,controllerRef,seekRequest,onO
  const g=scene?.geometry,s=g?.speaker,tr=scene?.speaker_transform;
  const frameKey=scene&&scene.height>scene.width?'9:16':'16:9';
  const contain=s?Math.min(s[2]/project.metadata.width,s[3]/project.metadata.height):1;
- const frame:VideoFrame=options.video_frames?.[frameKey]||(s&&tr?{zoom:tr.width/(project.metadata.width*contain),x:(tr.left-(s[2]-tr.width)/2)/s[2],y:(tr.top-(s[3]-tr.height)/2)/s[3]}:defaultFrame);
+ const frame:VideoFrame=options.video_frames?.[frameKey]||(g?.circle?defaultFrame:s&&tr?{zoom:tr.width/(project.metadata.width*contain),x:(tr.left-(s[2]-tr.width)/2)/s[2],y:(tr.top-(s[3]-tr.height)/2)/s[3]}:defaultFrame);
  const animated=!!(scene?.animate_media&&scene.layers&&scene.photos?.length);
  const photoInterval=Math.max(3,scene?.photo_interval||options.photo_interval||5);
  const photoIndex=animated&&lesson?Math.max(0,Math.floor(Math.max(0,time-lesson.start)/photoInterval))%scene!.photos!.length:0;
@@ -73,6 +75,21 @@ export default function LivePreview({onPhotoSearch,controllerRef,seekRequest,onO
   prevPhotoRef.current={lessonId:lesson.id,index:photoIndex,src:curSrc};
  },[animated,lesson?.id,photoIndex,scene?.photos]);
  function changeFrame(change:Partial<VideoFrame>){const next={...frame,...change};onFrameChange(frameKey,{zoom:Math.max(.25,Math.min(4,next.zoom)),x:Math.max(-1,Math.min(1,next.x)),y:Math.max(-1,Math.min(1,next.y))})}
+ const wheelState=useRef({frame,busy,changeFrame});
+ wheelState.current={frame,busy,changeFrame};
+ useEffect(()=>{
+  const el=speakerRef.current;if(!el)return;
+  const onWheel=(e:WheelEvent)=>{
+   e.preventDefault();e.stopPropagation();
+   const cur=wheelState.current;if(cur.busy)return;
+   const delta=e.deltaMode===1?e.deltaY*16:e.deltaMode===2?e.deltaY*120:e.deltaY;
+   if(!Number.isFinite(delta)||delta===0)return;
+   const nextZoom=Number((cur.frame.zoom*Math.exp(-delta*.0015)).toFixed(3));
+   cur.changeFrame({zoom:nextZoom});
+  };
+  el.addEventListener('wheel',onWheel,{passive:false});
+  return()=>el.removeEventListener('wheel',onWheel);
+ },[!!(scene&&g&&s&&tr)]);
  return <>
   <div className="live-stage" ref={stageRef}>
    {scene&&g&&s&&tr?<div className="live-surface" style={{width:fitted.width,height:fitted.height,visibility:fitted.width?'visible':'hidden'}}>
@@ -87,7 +104,7 @@ export default function LivePreview({onPhotoSearch,controllerRef,seekRequest,onO
      {scene.layers.chunks&&<img key={`ch-${lesson?.id}`} className="live-text-layer anim-chunks" src={scene.layers.chunks} alt=""/>}
     </>:<img className="live-page" src={scene.page} alt="Khung bài học đang chỉnh sửa"/>}
     {lesson&&<PhotoHotspot disabled={busy} onClick={()=>onPhotoSearch(lesson.id)} style={{left:`${g.photo[0]/scene.width*100}%`,top:`${g.photo[1]/scene.height*100}%`,width:`${g.photo[2]/scene.width*100}%`,height:`${g.photo[3]/scene.height*100}%`}}/>}
-    <div className="live-speaker draggable-video" title="Kéo để chỉnh vị trí video trong khung" onPointerDown={e=>{if(busy)return;e.currentTarget.setPointerCapture(e.pointerId);const r=e.currentTarget.getBoundingClientRect();drag.current={px:e.clientX,py:e.clientY,width:r.width,height:r.height,frame:{...frame}}}} onPointerMove={e=>{const d=drag.current;if(!d||busy)return;changeFrame({zoom:d.frame.zoom,x:Math.max(-1,Math.min(1,d.frame.x+(e.clientX-d.px)/d.width)),y:Math.max(-1,Math.min(1,d.frame.y+(e.clientY-d.py)/d.height))})}} onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}} style={{left:`${s[0]/scene.width*100}%`,top:`${s[1]/scene.height*100}%`,width:`${s[2]/scene.width*100}%`,height:`${s[3]/scene.height*100}%`,borderRadius:`${(g.speaker_radius??g.radius)/s[2]*100}% / ${(g.speaker_radius??g.radius)/s[3]*100}%`,background: '#F7F3EB'}}>
+    <div ref={speakerRef} className={`live-speaker draggable-video ${frameOpen?'framing-active':''}`} title="Bấm để mở phóng to/thu nhỏ · Kéo để chỉnh vị trí · Cuộn chuột để zoom" onPointerDown={e=>{if(busy)return;e.currentTarget.setPointerCapture(e.pointerId);const r=e.currentTarget.getBoundingClientRect();drag.current={px:e.clientX,py:e.clientY,width:r.width,height:r.height,frame:{...frame},moved:false}}} onPointerMove={e=>{const d=drag.current;if(!d||busy)return;const dx=e.clientX-d.px,dy=e.clientY-d.py;if(!d.moved&&Math.hypot(dx,dy)<4)return;d.moved=true;changeFrame({zoom:d.frame.zoom,x:Math.max(-1,Math.min(1,d.frame.x+dx/d.width)),y:Math.max(-1,Math.min(1,d.frame.y+dy/d.height))})}} onPointerUp={()=>{const d=drag.current;drag.current=null;if(d&&!d.moved&&!busy)setFrameOpen(v=>!v)}} onPointerCancel={()=>{drag.current=null}} style={{left:`${s[0]/scene.width*100}%`,top:`${s[1]/scene.height*100}%`,width:`${s[2]/scene.width*100}%`,height:`${s[3]/scene.height*100}%`,borderRadius:`${(g.speaker_radius??g.radius)/s[2]*100}% / ${(g.speaker_radius??g.radius)/s[3]*100}%`,background: '#F7F3EB'}}>
      <video ref={videoRef} playsInline preload="auto" src={media(project.id,scene.source.file)} style={{left:`${tr.left/s[2]*100}%`,top:`${tr.top/s[3]*100}%`,width:`${tr.width/s[2]*100}%`,height:`${tr.height/s[3]*100}%`}} onLoadedMetadata={e=>{e.currentTarget.currentTime=Math.min(timeRef.current,project.metadata.duration)}} />
     </div>
     {!activePause&&scene.subtitle&&scene.subtitle_rect&&<img key={animated?`sub-${caption?.id}`:'sub'} className={`live-subtitle ${animated?'anim-sub':''}`} alt="Phụ đề đang chỉnh sửa" src={scene.subtitle} style={{left:`${scene.subtitle_rect[0]/scene.width*100}%`,top:`${scene.subtitle_rect[1]/scene.height*100}%`,width:`${scene.subtitle_rect[2]/scene.width*100}%`,height:`${scene.subtitle_rect[3]/scene.height*100}%`}}/>}
@@ -96,7 +113,7 @@ export default function LivePreview({onPhotoSearch,controllerRef,seekRequest,onO
   <div className="live-controls">
    <button className="secondary" disabled={!scene} onClick={()=>controllerRef.current?.toggle()}>{playing?'Tạm dừng':'Phát'}</button>
    <input aria-label="Tua bản xem trực tiếp" type="range" min="0" max={assemblyDuration} step=".033333" value={Math.min(outCursor,assemblyDuration)} onChange={e=>controllerRef.current?.seek(Number(e.target.value))}/>
-   <details className="frame-settings inline-popover"><summary>Khung &amp; vị trí</summary><fieldset disabled={busy||!scene} className="video-frame-controls popover-card">{<><label>{frameKey==='9:16'?'Bố cục dọc':'Bố cục ngang'}<select aria-label="Bố cục video" value={options[frameKey==='9:16'?'portrait_layout':'landscape_layout']||'classic'} onChange={e=>onLayoutChange(frameKey==='9:16'?'portrait_layout':'landscape_layout',e.target.value as 'classic'|'circle')}><option value="circle">{frameKey==='9:16'?'Video tròn · dưới căn giữa':'Ảnh trái · chữ phải · mặt tròn'}</option><option value="classic">Bố cục cũ</option></select></label>{g?.circle&&<label>Kích thước vòng tròn · {Math.round((options.speaker_size??.25)*100)}% chiều cao<input aria-label="Kích thước vòng tròn" type="range" min=".15" max=".4" step=".01" value={options.speaker_size??.25} onChange={e=>onSizeChange(Number(e.target.value))}/></label>}</>}<label>Zoom video trong khung · {Math.round(frame.zoom*100)}%<input aria-label="Zoom video trong khung" type="range" min=".25" max="4" step=".01" value={frame.zoom} onChange={e=>changeFrame({zoom:Number(e.target.value)})}/></label><label>Vị trí ngang<input aria-label="Vị trí video ngang" type="range" min="-1" max="1" step=".01" value={frame.x} onChange={e=>changeFrame({x:Number(e.target.value)})}/></label><label>Vị trí dọc<input aria-label="Vị trí video dọc" type="range" min="-1" max="1" step=".01" value={frame.y} onChange={e=>changeFrame({y:Number(e.target.value)})}/></label><button className="secondary" onClick={()=>onFrameChange(frameKey,{...defaultFrame})}>Đặt lại video</button><small>Kéo video để can vị trí · Toàn video · Lưu riêng khung {frameKey}</small></fieldset></details>
+   <details className="frame-settings inline-popover" open={frameOpen}><summary onClick={e=>{e.preventDefault();setFrameOpen(v=>!v)}}>Khung &amp; vị trí</summary><fieldset disabled={busy||!scene} className="video-frame-controls popover-card">{<><label>{frameKey==='9:16'?'Bố cục dọc':'Bố cục ngang'}<select aria-label="Bố cục video" value={options[frameKey==='9:16'?'portrait_layout':'landscape_layout']||'classic'} onChange={e=>onLayoutChange(frameKey==='9:16'?'portrait_layout':'landscape_layout',e.target.value as 'classic'|'circle')}><option value="circle">{frameKey==='9:16'?'Video tròn · dưới căn giữa':'Ảnh trái · chữ phải · mặt tròn'}</option><option value="classic">Bố cục cũ</option></select></label>{g?.circle&&<label>Kích thước vòng tròn · {Math.round((options.speaker_size??.25)*100)}% chiều cao<input aria-label="Kích thước vòng tròn" type="range" min=".15" max=".4" step=".01" value={options.speaker_size??.25} onChange={e=>onSizeChange(Number(e.target.value))}/></label>}</>}<div className="zoom-row"><label>Zoom video trong khung · {Math.round(frame.zoom*100)}%<input aria-label="Zoom video trong khung" type="range" min=".25" max="4" step=".01" value={frame.zoom} onChange={e=>changeFrame({zoom:Number(e.target.value)})}/></label><div className="zoom-step-buttons"><button type="button" className="secondary" aria-label="Thu nhỏ video" onClick={()=>changeFrame({zoom:Number((frame.zoom-.1).toFixed(2))})}>-</button><button type="button" className="secondary" aria-label="Phóng to video" onClick={()=>changeFrame({zoom:Number((frame.zoom+.1).toFixed(2))})}>+</button></div></div><label>Vị trí ngang<input aria-label="Vị trí video ngang" type="range" min="-1" max="1" step=".01" value={frame.x} onChange={e=>changeFrame({x:Number(e.target.value)})}/></label><label>Vị trí dọc<input aria-label="Vị trí video dọc" type="range" min="-1" max="1" step=".01" value={frame.y} onChange={e=>changeFrame({y:Number(e.target.value)})}/></label><button className="secondary" onClick={()=>onFrameChange(frameKey,{...defaultFrame})}>Đặt lại video</button><small>Bấm vào video để mở chỉnh cỡ · Kéo để chỉnh vị trí · Cuộn chuột để phóng to/thu nhỏ</small></fieldset></details>
   </div>
   {audioStatus&&<p className="audio-status" role="status">{audioStatus}</p>}
   {audioError&&<p className="live-warning" role="alert">{audioError}</p>}
