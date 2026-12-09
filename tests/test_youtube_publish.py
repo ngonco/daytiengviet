@@ -315,8 +315,10 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
         click_delays = [e[1] for e in events if e[0] == 'click']
         self.assertTrue(click_delays and click_delays[0] >= 45)
 
+        youtube._human_idle_drift(page)
         youtube._human_scroll(page, ['#scroll'])
         self.assertTrue(any(e[0] == 'wheel' and e[1] > 0 for e in events))
+        self.assertTrue(all(e[1] == 1 for e in events if e[0] == 'move'))
 
         # Short title uses char-by-char keyboard.type; already-matching text skips re-typing.
         events.clear()

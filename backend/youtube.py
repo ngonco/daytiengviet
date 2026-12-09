@@ -382,12 +382,18 @@ def _human_wait(page, min_ms=450, max_ms=1200, context=None):
 
 def _human_idle_drift(page, context=None):
     """Move the pointer casually inside a safe viewport area after navigation."""
+    from .media import Cancelled
     try:
+        if context:
+            context.check()
         vp = page.viewport_size or {'width': 1280, 'height': 720}
         x = random.randint(int(vp['width'] * 0.25), int(vp['width'] * 0.72))
         y = random.randint(int(vp['height'] * 0.2), int(vp['height'] * 0.65))
-        page.mouse.move(x, y, steps=random.randint(8, 18))
+        # Camoufox native humanize=1.2 already interpolates each move; passing steps>1 multiplies maxTime per step.
+        page.mouse.move(x, y)
         _human_wait(page, 180, 450, context)
+    except Cancelled:
+        raise
     except Exception:
         pass
 
@@ -419,7 +425,7 @@ def _human_scroll(page, container_selectors, context=None):
                 if box and box['width'] > 20 and box['height'] > 20:
                     cx = box['x'] + box['width'] * random.uniform(0.35, 0.65)
                     cy = box['y'] + box['height'] * random.uniform(0.35, 0.65)
-                    page.mouse.move(cx, cy, steps=random.randint(6, 12))
+                    page.mouse.move(cx, cy)
                     for _ in range(random.randint(3, 5)):
                         page.mouse.wheel(0, random.randint(180, 320))
                         _human_wait(page, 130, 290, context)
@@ -716,6 +722,8 @@ def _open_studio_and_prepare(page, title, start_date, context=None):
     create_btn = page.locator('#create-icon, ytcp-button#create-icon, [aria-label*="Create" i], [aria-label*="Tạo" i]').first
     create_btn.wait_for(state='visible', timeout=25_000)
 
+    if context:
+        context.progress(86, 'Đang kiểm tra lịch trống và video trùng trên kênh YouTube Studio...')
     studio_taken = set()
     studio_titles = set()
     try:
@@ -734,6 +742,8 @@ def _open_studio_and_prepare(page, title, start_date, context=None):
 
 
 def _upload_and_fill_details(page, create_btn, mp4_path, title, description, scheduled_date, publish_hour, context=None):
+    if context:
+        context.progress(88, 'Đang mở hộp tải video lên YouTube Studio...')
     _human_move_and_click(page, create_btn, timeout=15_000, context=context)
     _human_wait(page, 450, 950, context)
     upload_item = page.locator('#text-item-0, tp-yt-paper-item:has-text("Upload"), tp-yt-paper-item:has-text("Tải video")').first
