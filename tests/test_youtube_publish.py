@@ -71,6 +71,7 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
         d2 = date.fromisoformat(calls[1]['scheduled_date'])
         self.assertEqual((d2 - d1).days, 1)
         self.assertEqual(calls[0]['publish_hour'], '19:00')
+        self.assertTrue(calls[0]['headless'])
         self.assertIn('Topic: Saying hello in Vietnamese', calls[0]['description'])
         self.assertNotIn('Topic: Xin chào', calls[0]['description'])
         saved_p1 = store.read(p1['id'])
@@ -340,6 +341,113 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
         youtube._fill_editable(page, FakeLocator(text_value=''), long_desc, chunked=True)
         self.assertTrue(any(e[0] == 'insert_text' and 'Topic: Greetings' in e[1] for e in events))
         self.assertTrue(any(e[0] == 'type' and e[1] == '#' for e in events))
+
+    def test_youtube_headless_config_default_toggle_and_worker_propagation(self):
+        from backend.app import automation_config, automation_read, AutomationConfig
+        self.assertTrue(automation.config()['youtube_headless'])
+        self.assertTrue(automation_read()['config']['youtube_headless'])
+
+        snap_off = automation_config(AutomationConfig(youtube_headless=False))
+        self.assertFalse(snap_off['config']['youtube_headless'])
+        self.assertFalse(automation.config()['youtube_headless'])
+
+        calls = []
+        youtube.UPLOAD_HOOK = lambda **kw: calls.append(kw) or {'video_url': 'https://youtu.be/vis1'}
+        p = self._make_project('9999999999999999', datetime.now(timezone.utc).isoformat(), 'v.mp4', 330, 'Cảm ơn', 'Thank you')
+        with patch('backend.providers.translate_summary_en', return_value='Saying thank you in Vietnamese'):
+            j = store.job_create(p['id'], 'approve_publish', {})
+            worker.execute(j)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0]['headless'])
+
+        snap_on = automation_config(AutomationConfig(youtube_headless=True))
+        self.assertTrue(snap_on['config']['youtube_headless'])
+
+    def test_upload_complete_detection_and_video_id_extraction(self):
+        self.assertEqual(youtube._extract_video_id('https://youtu.be/AbCdEf12345'), 'AbCdEf12345')
+        self.assertEqual(youtube._extract_video_id('https://www.youtube.com/watch?v=XyZ98765432'), 'XyZ98765432')
+        self.assertEqual(youtube._extract_video_id('https://youtube.com/shorts/ShOrT123456'), 'ShOrT123456')
+        self.assertEqual(youtube._extract_video_id('https://studio.youtube.com/video/StUdIo99999/edit'), 'StUdIo99999')
+
+        for pending in ('', 'Uploading 42%...', 'Đang tải lên 99% · Còn 1 phút', '42% uploaded'):
+            self.assertFalse(youtube._is_upload_complete_text(pending), pending)
+        for done in (
+            '100% uploaded',
+            'Upload complete · Processing HD',
+            'Checks complete. No issues found.',
+            'Đã tải lên 100%',
+            'Quá trình tải lên đã hoàn tất',
+            'Đang xử lý video · Không tìm thấy vấn đề',
+        ):
+            self.assertTrue(youtube._is_upload_complete_text(done), done)
+
+    def test_two_phase_headless_upload_and_visible_handoff(self):
+        from contextlib import contextmanager
+        launched = []
+
+        class FakePage:
+            url = 'https://studio.youtube.com'
+            def is_closed(self):
+                return False
+            def wait_for_timeout(self, ms):
+                pass
+
+        class FakeBrowser:
+            def __init__(self):
+                self.pages = [FakePage()]
+
+        @contextmanager
+        def fake_launch(headless=False):
+            launched.append(headless)
+            yield FakeBrowser()
+
+        with patch.object(youtube, '_ensure_camoufox_ready', return_value='camoufox.exe'), \
+             patch.object(youtube, '_launch_persistent', side_effect=fake_launch), \
+             patch.object(youtube, '_open_studio_and_prepare', return_value=('btn', '2026-12-10')), \
+             patch.object(youtube, '_upload_and_fill_details', return_value=('https://youtu.be/DrAfT12345', 'DrAfT12345')), \
+             patch.object(youtube, '_wait_for_upload_complete', return_value='100% uploaded') as wait_up, \
+             patch.object(youtube, '_human_wait'), \
+             patch.object(youtube, '_open_draft_for_schedule', return_value=True) as open_draft, \
+             patch.object(youtube, '_wait_for_user_schedule', return_value={'video_url': 'https://youtu.be/DrAfT12345', 'scheduled_date': '2026-12-10'}) as wait_user:
+            res = youtube.upload_and_schedule('clip.mp4', 'Title', 'Desc', '2026-12-10', '19:00', headless=True)
+
+        self.assertEqual(launched, [True, False])
+        wait_up.assert_called_once()
+        open_draft.assert_called_once()
+        self.assertEqual(open_draft.call_args[0][1], 'DrAfT12345')
+        wait_user.assert_called_once()
+        self.assertEqual(res['scheduled_date'], '2026-12-10')
+
+        # Toggling headless=False keeps a single visible browser launch.
+        launched.clear()
+        with patch.object(youtube, '_ensure_camoufox_ready', return_value='camoufox.exe'), \
+             patch.object(youtube, '_launch_persistent', side_effect=fake_launch), \
+             patch.object(youtube, '_open_studio_and_prepare', return_value=('btn', '2026-12-10')), \
+             patch.object(youtube, '_upload_and_fill_details', return_value=('https://youtu.be/Vis12345', 'Vis12345')), \
+             patch.object(youtube, '_wait_for_user_schedule', return_value={'video_url': 'https://youtu.be/Vis12345', 'scheduled_date': '2026-12-10'}):
+            youtube.upload_and_schedule('clip.mp4', 'Title', 'Desc', '2026-12-10', '19:00', headless=False)
+        self.assertEqual(launched, [False])
+
+        # Unauthenticated session during headless Phase 1 stops immediately without opening Phase 2.
+        launched.clear()
+        class LoginPage:
+            url = 'https://accounts.google.com/v3/signin'
+            def goto(self, *a, **kw):
+                pass
+        class LoginBrowser:
+            pages = [LoginPage()]
+        @contextmanager
+        def fake_login_launch(headless=False):
+            launched.append(headless)
+            yield LoginBrowser()
+        with patch.object(youtube, '_ensure_camoufox_ready', return_value='camoufox.exe'), \
+             patch.object(youtube, '_launch_persistent', side_effect=fake_login_launch), \
+             patch.object(youtube, '_human_wait'), \
+             patch.object(youtube, '_human_idle_drift'):
+            with self.assertRaises(RuntimeError) as ctx:
+                youtube.upload_and_schedule('clip.mp4', 'Title', 'Desc', '2026-12-10', '19:00', headless=True)
+        self.assertIn('Đăng nhập YouTube Studio', str(ctx.exception))
+        self.assertEqual(launched, [True])
 
 
 if __name__ == '__main__':

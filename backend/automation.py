@@ -36,14 +36,15 @@ def signature(path):
 
 def config():
     with store.connect() as db:row=db.execute('SELECT data FROM automation_settings WHERE id=1').fetchone()
-    base={'folder':'','enabled':False,'message':'','auto_delete_days':0,'youtube_publish_hour':'19:00'}
+    base={'folder':'','enabled':False,'message':'','auto_delete_days':0,'youtube_publish_hour':'19:00','youtube_headless':True}
     return {**base,**json.loads(row[0])} if row else base
 
 
-def configure(folder=None,enabled=None,message=None,remove_background=None,auto_delete_days=None,youtube_publish_hour=None):
+def configure(folder=None,enabled=None,message=None,remove_background=None,auto_delete_days=None,youtube_publish_hour=None,youtube_headless=None):
     with store.LOCK:
         value=config()
         if remove_background is not None:value['remove_background']=bool(remove_background)
+        if youtube_headless is not None:value['youtube_headless']=bool(youtube_headless)
         if auto_delete_days is not None:
             days=int(auto_delete_days)
             if days<0 or days>365:raise ValueError('Số ngày tự động xoá phải từ 0 (tắt) đến 365 ngày.')
@@ -108,7 +109,7 @@ def snapshot():
         row['can_retry']=can_retry
         if can_retry:retryable+=1
     cfg=config()
-    return {'config':{key:cfg.get(key) for key in ['folder','enabled','message','remove_background','auto_delete_days','youtube_publish_hour']},'items':rows[:300],'counts':{state:sum(r['state']==state for r in rows) for state in ['waiting','running','retry_wait','done','failed','needs_attention','cancelled']},'retryable_count':retryable}
+    return {'config':{key:cfg.get(key) for key in ['folder','enabled','message','remove_background','auto_delete_days','youtube_publish_hour','youtube_headless']},'items':rows[:300],'counts':{state:sum(r['state']==state for r in rows) for state in ['waiting','running','retry_wait','done','failed','needs_attention','cancelled']},'retryable_count':retryable}
 
 
 def native_folder():

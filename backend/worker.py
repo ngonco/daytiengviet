@@ -159,11 +159,12 @@ def execute(job):
         export_hash=automation.digest(export_path)
         cfg=automation.config()
         publish_hour=cfg.get('youtube_publish_hour','19:00')
+        headless=bool(cfg.get('youtube_headless',True))
         scheduled_date=youtube.next_available_slot(request.get('start_date'))
         project=youtube.ensure_english_summary(project,context=context)
         video_title,video_desc=youtube.build_youtube_metadata(project)
         youtube.check_duplicate(source_hash,export_hash,title=video_title)
-        uploaded=youtube.upload_and_schedule(export_path,video_title,video_desc,scheduled_date,publish_hour,context,start_date=request.get('start_date'))
+        uploaded=youtube.upload_and_schedule(export_path,video_title,video_desc,scheduled_date,publish_hour,context,start_date=request.get('start_date'),headless=headless)
         final_date=uploaded.get('scheduled_date') or scheduled_date
         record=youtube.record_upload(project['id'],source_hash,export_hash,final_date,publish_hour,video_title,'scheduled',uploaded.get('video_url',''))
         store.update(project['id'],youtube=record,status='ready')

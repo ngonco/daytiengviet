@@ -3,7 +3,7 @@ import {FolderOpen,Play,Pause,RefreshCw,Youtube} from 'lucide-react';
 
 type Item={hash:string;source:string;state:string;project_id?:string;output?:string;error?:string;message?:string;progress?:number;duplicate_paths?:string[];retry_at?:number;can_retry?:boolean};
 type Upload={id:string;scheduled_date:string;publish_hour:string;title:string;status:string;video_url?:string;project_id:string};
-type Snapshot={config:{folder:string;enabled:boolean;remove_background?:boolean;auto_delete_days?:number;youtube_publish_hour?:string;message:string};items:Item[];counts:Record<string,number>;retryable_count?:number};
+type Snapshot={config:{folder:string;enabled:boolean;remove_background?:boolean;auto_delete_days?:number;youtube_publish_hour?:string;youtube_headless?:boolean;message:string};items:Item[];counts:Record<string,number>;retryable_count?:number};
 const labels:Record<string,string>={waiting:'Đang chờ',running:'Đang dựng',retry_wait:'Chờ thử lại',done:'Đã dựng bản nháp',failed:'Chưa hoàn tất',needs_attention:'Cần kiểm tra cấu hình',cancelled:'Đã dừng'};
 async function request(path:string,body?:unknown,method='POST'){
  const response=await fetch('/api/automation'+path,body===undefined?{method}:{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -31,6 +31,7 @@ async function request(path:string,body?:unknown,method='POST'){
     <label>Tự động xoá dự án &amp; video gốc (ngày, 0 = tắt)<input type="number" min={0} max={365} value={data?.config.auto_delete_days??0} disabled={pending||!data} onChange={e=>act(async()=>{await request('',{auto_delete_days:Math.max(0,Math.min(365,Number(e.target.value)||0))},'PUT')})}/></label>
     <button className="secondary" disabled={pending} onClick={()=>act(async()=>{const r=await fetch('/api/youtube/login',{method:'POST'});const j=await r.json();if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Không mở được Camoufox YouTube Studio.');setYtNote(j.message||'Đã mở Camoufox YouTube Studio.')})}><Youtube size={16}/> Đăng nhập YouTube Studio</button>
    </div>
+   <label className="check-label"><input type="checkbox" checked={data?.config.youtube_headless??true} disabled={pending||!data} onChange={e=>act(async()=>{await request('',{youtube_headless:e.target.checked},'PUT')})}/> Đăng YouTube ở chế độ ẩn (headless), xong hết mới hiện cửa sổ bấm Lên lịch</label>
    <label className="check-label"><input type="checkbox" checked={!data?.config.remove_background} disabled={pending||!data} onChange={e=>act(async()=>{await request('',{remove_background:!e.target.checked},'PUT')})}/> Không xoá nền video</label>
    <p><b>Đến 90 giây: dọc 9:16 · Trên 90 giây: ngang 16:9</b><br/>Chạy tuần tự từng video đến khi tạo xong bản nháp · Phụ đề Việt-Anh · {data?.config.remove_background?'Xoá nền bằng GPU':'Giữ nền video gốc'} · Tự cân âm lượng giọng nói</p>
    <small>Nhớ nguồn và lịch sử đã đăng YouTube theo hash nội dung kể cả khi dự án/video gốc đã bị xoá theo hạn ngày.</small>

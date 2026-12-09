@@ -632,138 +632,353 @@ def _fill_schedule_fields(page, scheduled_date, publish_hour, context=None):
         pass
 
 
-def upload_and_schedule(mp4_path, title, description, scheduled_date, publish_hour='19:00', context=None, start_date=None):
-    if UPLOAD_HOOK is not None:
-        return UPLOAD_HOOK(mp4_path=mp4_path, title=title, description=description, scheduled_date=scheduled_date, publish_hour=publish_hour, context=context)
+def _extract_video_id(url):
+    text = str(url or '')
+    for pat in (
+        r'youtu\.be/([A-Za-z0-9_-]{6,})',
+        r'[?&]v=([A-Za-z0-9_-]{6,})',
+        r'/shorts/([A-Za-z0-9_-]{6,})',
+        r'/video/([A-Za-z0-9_-]{6,})',
+    ):
+        m = re.search(pat, text)
+        if m:
+            return m.group(1)
+    return ''
+
+
+def _is_upload_complete_text(text):
+    """Return True when YouTube Studio upload progress indicates 100% file upload completion."""
+    raw = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not raw:
+        return False
+    if re.search(r'(?:uploading|đang tải lên)\s*\b([0-9]|[1-9][0-9])%', raw, re.I):
+        return False
+    if re.search(r'\b([0-9]|[1-9][0-9])%\s*(?:uploaded|đã tải lên|left|còn lại)', raw, re.I):
+        return False
+    return bool(re.search(
+        r'\b100%|upload complete|uploaded\s+100%|checks?\s+complete|checking\b|no issues found|processing\b|finished processing|'
+        r'đã tải lên\s*100%|tải lên đã hoàn tất|quá trình tải lên|đang kiểm tra|kiểm tra đã hoàn tất|không tìm thấy vấn đề|đang xử lý|đã xử lý',
+        raw,
+        re.I,
+    ))
+
+
+def _read_draft_link(page):
+    try:
+        link = page.locator('ytcp-uploads-dialog a[href*="youtu.be/"], ytcp-uploads-dialog a[href*="youtube.com/watch"], ytcp-uploads-dialog a[href*="youtube.com/shorts/"], a[href*="youtu.be/"], a[href*="youtube.com/watch"]').first
+        if link.count():
+            href = link.get_attribute('href') or ''
+            return href, _extract_video_id(href)
+    except Exception:
+        pass
+    return '', ''
+
+
+def _wait_for_upload_complete(page, context=None, timeout_seconds=1800):
+    """Wait in headless mode until YouTube Studio finishes uploading 100% of the video file."""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if context:
+            context.check()
+        if page.is_closed():
+            raise RuntimeError('Trình duyệt ẩn YouTube Studio đã đóng khi đang tải video lên.')
+        texts = []
+        for sel in (
+            'ytcp-video-upload-progress',
+            'ytcp-uploads-dialog .progress-label',
+            'ytcp-uploads-dialog [class*="progress"]',
+        ):
+            try:
+                loc = page.locator(sel).first
+                if loc.count():
+                    txt = re.sub(r'\s+', ' ', loc.inner_text() or '').strip()
+                    if txt:
+                        texts.append(txt)
+            except Exception:
+                continue
+        combined = ' | '.join(texts)
+        if _is_upload_complete_text(combined):
+            return combined
+        if context and combined:
+            pct = re.search(r'(\d{1,3})%', combined)
+            if pct:
+                context.progress(92, f'Đang tải video ẩn lên YouTube Studio ({pct.group(1)}%)...')
+        page.wait_for_timeout(1000)
+    raise TimeoutError('Hết thời gian chờ tải video lên YouTube Studio ở chế độ ẩn.')
+
+
+def _open_studio_and_prepare(page, title, start_date, context=None):
+    page.goto('https://studio.youtube.com', wait_until='domcontentloaded', timeout=45_000)
+    _human_wait(page, 1300, 2400, context)
+    _human_idle_drift(page, context)
+    if 'accounts.google.com' in page.url:
+        raise RuntimeError('Chưa đăng nhập YouTube Studio. Hãy bấm "Đăng nhập YouTube Studio" trước.')
+    create_btn = page.locator('#create-icon, ytcp-button#create-icon, [aria-label*="Create" i], [aria-label*="Tạo" i]').first
+    create_btn.wait_for(state='visible', timeout=25_000)
+
+    studio_taken = set()
+    studio_titles = set()
+    try:
+        content_nav = page.locator('#menu-item-1, a[href*="/videos"]').first
+        if content_nav.count() and content_nav.is_visible():
+            _human_move_and_click(page, content_nav, timeout=10_000, context=context)
+            _human_wait(page, 1400, 2400, context)
+        studio_taken, studio_titles, _ = _read_studio_state(page, include_tabs=True, context=context)
+    except Exception:
+        pass
+
+    if _strip_tags(title) and _strip_tags(title) in studio_titles:
+        raise ValueError(f'Video "{title}" đã có sẵn trên kênh YouTube Studio. Hệ thống chặn đăng trùng.')
+
+    return create_btn, next_available_slot(start_date, extra_taken=studio_taken)
+
+
+def _upload_and_fill_details(page, create_btn, mp4_path, title, description, scheduled_date, publish_hour, context=None):
+    _human_move_and_click(page, create_btn, timeout=15_000, context=context)
+    _human_wait(page, 450, 950, context)
+    upload_item = page.locator('#text-item-0, tp-yt-paper-item:has-text("Upload"), tp-yt-paper-item:has-text("Tải video")').first
+    _human_move_and_click(page, upload_item, timeout=15_000, context=context)
+    _human_wait(page, 500, 1000, context)
+    file_input = page.locator('input[type="file"]').first
+    file_input.set_input_files(str(Path(mp4_path).resolve()))
+    if context:
+        context.progress(90, f'Đang tải video và nhập liệu tự nhiên cho lịch {scheduled_date} {publish_hour}')
+
+    title_box = page.locator('ytcp-video-title #textbox').first
+    title_box.wait_for(state='visible', timeout=45_000)
+    # Wait for YouTube Studio to hydrate initial filename ("final") and upload defaults before overwriting.
+    _human_wait(page, 2100, 3200, context)
+    _fill_editable(page, title_box, title[:100], context=context, chunked=False)
+    _human_wait(page, 550, 1150, context)
+    desc_box = page.locator('ytcp-video-description #textbox').first
+    if desc_box.count():
+        _fill_editable(page, desc_box, description[:5000], context=context, chunked=True)
+        _human_wait(page, 550, 1100, context)
+    not_kids = page.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
+    if not_kids.count():
+        _human_scroll(
+            page,
+            ['ytcp-uploads-dialog #scrollable-content', 'ytcp-uploads-dialog tp-yt-iron-pages'],
+            context=context,
+        )
+        _human_move_and_click(page, not_kids, timeout=10_000, context=context)
+        _human_wait(page, 450, 950, context)
+
+    # Re-verify title only if YouTube Studio's late hydration overwrote it.
+    expected_title = re.sub(r'\s+', ' ', title[:100]).strip()
+    current_title = _read_editable(title_box)
+    if current_title != expected_title and expected_title[:20] not in current_title:
+        _fill_editable(page, title_box, title[:100], context=context, chunked=False)
+        _human_wait(page, 400, 800, context)
+
+    draft_url, draft_id = _read_draft_link(page)
+    _advance_to_visibility(page, context=context)
+    _fill_schedule_fields(page, scheduled_date, publish_hour, context=context)
+    if not draft_id:
+        draft_url, draft_id = _read_draft_link(page)
+    return draft_url, draft_id
+
+
+def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour, context=None):
+    """Open the already-uploaded Draft in visible YouTube Studio and ready the Schedule screen."""
+    page.goto('https://studio.youtube.com', wait_until='domcontentloaded', timeout=45_000)
+    _human_wait(page, 1200, 2000, context)
+    if 'accounts.google.com' in page.url:
+        raise RuntimeError('Chưa đăng nhập YouTube Studio. Hãy bấm "Đăng nhập YouTube Studio" trước.')
+
+    opened_modal = False
+    try:
+        content_nav = page.locator('#menu-item-1, a[href*="/videos"]').first
+        if content_nav.count() and content_nav.is_visible():
+            _human_move_and_click(page, content_nav, timeout=10_000, context=context)
+            _human_wait(page, 1200, 2000, context)
+        want_title = _strip_tags(title)
+        tab_selectors = (
+            'tp-yt-paper-tab:has-text("Videos")',
+            'tp-yt-paper-tab:has-text("Shorts")',
+            'tp-yt-paper-tab:has-text("Video ngắn")',
+        )
+        for tab_sel in (None, *tab_selectors):
+            if tab_sel is not None:
+                tab = page.locator(tab_sel).first
+                if not (tab.count() and tab.is_visible()):
+                    continue
+                _human_move_and_click(page, tab, timeout=8000, context=context)
+                _human_wait(page, 1000, 1700, context)
+            rows = page.locator('ytcp-video-row')
+            row_count = rows.count()
+            for idx in range(row_count):
+                row = rows.nth(idx)
+                try:
+                    row_text = row.inner_text()
+                except Exception:
+                    continue
+                has_id = bool(draft_id and row.locator(f'a[href*="{draft_id}"]').count())
+                has_title = bool(want_title and want_title in _strip_tags(row_text) and re.search(r'\bDraft\b|Bản nháp', row_text, re.I))
+                if not (has_id or has_title):
+                    continue
+                try:
+                    row.hover(timeout=5000)
+                    _human_wait(page, 200, 400, context)
+                except Exception:
+                    pass
+                for btn_sel in (
+                    'ytcp-button:has-text("Edit draft")',
+                    'button:has-text("Edit draft")',
+                    'ytcp-button:has-text("Chỉnh sửa bản nháp")',
+                    'button:has-text("Chỉnh sửa bản nháp")',
+                    '#edit-draft-button',
+                ):
+                    btn = row.locator(btn_sel).first
+                    if btn.count() and btn.is_visible():
+                        _human_move_and_click(page, btn, timeout=8000, context=context)
+                        dialog = page.locator('ytcp-uploads-dialog').first
+                        dialog.wait_for(state='visible', timeout=15_000)
+                        opened_modal = True
+                        break
+                if opened_modal:
+                    break
+            if opened_modal:
+                break
+    except Exception:
+        opened_modal = False
+
+    if opened_modal:
+        _human_wait(page, 700, 1200, context)
+        _advance_to_visibility(page, context=context)
+        _fill_schedule_fields(page, scheduled_date, publish_hour, context=context)
+        return True
+
+    if draft_id:
+        page.goto(f'https://studio.youtube.com/video/{draft_id}/edit', wait_until='domcontentloaded', timeout=45_000)
+        _human_wait(page, 1400, 2200, context)
+        vis_btn = page.locator('#visibility-container, ytcp-video-metadata-visibility, [aria-label*="Visibility" i], [aria-label*="Chế độ hiển thị" i]').first
+        if vis_btn.count() and vis_btn.is_visible():
+            _human_move_and_click(page, vis_btn, timeout=10_000, context=context)
+            _human_wait(page, 600, 1100, context)
+            _fill_schedule_fields(page, scheduled_date, publish_hour, context=context)
+        return False
+
+    raise RuntimeError('Không mở lại được bản nháp video vừa tải lên YouTube Studio. Hãy tắt chế độ headless để kiểm tra trực tiếp.')
+
+
+def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=None, modal_mode=True):
     from .media import Cancelled
+
+    closed = False
+    confirmed = False
+    video_url = draft_url
+    final_date = scheduled_date
+    saw_dialog = modal_mode
+    for _ in range(600):
+        if context:
+            context.check()
+        if page.is_closed():
+            closed = True
+            break
+        try:
+            upload_dialog = page.locator('ytcp-uploads-dialog').first
+            if upload_dialog.count() and upload_dialog.is_visible():
+                saw_dialog = True
+            share_dialog = page.locator('ytcp-video-share-dialog, #share-url').first
+            if share_dialog.count() and share_dialog.is_visible():
+                confirmed = True
+                try:
+                    parsed = parse_studio_dates([share_dialog.inner_text()])
+                    if parsed:
+                        final_date = sorted(parsed)[0]
+                except Exception:
+                    pass
+                link = page.locator('a[href*="youtu.be/"], a[href*="youtube.com/watch"]').first
+                if link.count():
+                    video_url = link.get_attribute('href') or video_url
+                break
+            if not modal_mode:
+                vis_box = page.locator('#visibility-container, ytcp-video-metadata-visibility').first
+                save_btn = page.locator('#save').first
+                if vis_box.count() and vis_box.is_visible():
+                    vis_text = vis_box.inner_text() or ''
+                    save_disabled = save_btn.count() and save_btn.is_disabled()
+                    if save_disabled and re.search(r'\bScheduled\b|Đã lên lịch|Lên lịch', vis_text, re.I):
+                        confirmed = True
+                        parsed = parse_studio_dates([vis_text])
+                        if parsed:
+                            final_date = sorted(parsed)[0]
+                        break
+            if saw_dialog and (not upload_dialog.count() or not upload_dialog.is_visible()):
+                # Dialog closed: verify in Content list that video is genuinely Scheduled, NOT Draft.
+                _human_wait(page, 1400, 2000, context)
+                _, _, rows = _read_studio_state(page, include_tabs=True, context=context)
+                want = _strip_tags(title)
+                matched = [r for r in rows if want and want in r['title']]
+                if matched and any(r['scheduled'] for r in matched):
+                    confirmed = True
+                    sched = next(r for r in matched if r['scheduled'])
+                    if sched['dates']:
+                        final_date = sorted(sched['dates'])[0]
+                else:
+                    raise Cancelled('Video mới chỉ được lưu ở trạng thái Nháp (Draft), chưa bấm Lên lịch.')
+                break
+        except Cancelled:
+            raise
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+    if confirmed:
+        return {'video_url': video_url, 'scheduled_date': final_date}
+    if closed:
+        raise Cancelled('Bạn đã đóng YouTube Studio trước khi bấm Lên lịch.')
+    raise TimeoutError('Hết thời gian chờ bạn bấm nút Lên lịch trên YouTube Studio.')
+
+
+def upload_and_schedule(mp4_path, title, description, scheduled_date, publish_hour='19:00', context=None, start_date=None, headless=True):
+    if UPLOAD_HOOK is not None:
+        return UPLOAD_HOOK(
+            mp4_path=mp4_path, title=title, description=description,
+            scheduled_date=scheduled_date, publish_hour=publish_hour, context=context, headless=headless,
+        )
 
     _ensure_camoufox_ready()
     if not _BROWSER_LOCK.acquire(blocking=False):
         raise RuntimeError('Trình duyệt Camoufox YouTube Studio đang mở. Hãy đóng cửa sổ đang mở rồi thử lại.')
 
-    if context:
-        context.progress(85, 'Đang mở Camoufox YouTube Studio kiểm tra lịch và video trùng...')
     try:
+        if headless:
+            if context:
+                context.progress(85, 'Đang mở YouTube Studio chạy ẩn (headless) để kiểm tra lịch và tải video...')
+            draft_url = ''
+            draft_id = ''
+            with _launch_persistent(headless=True) as browser:
+                page = browser.pages[0] if browser.pages else browser.new_page()
+                create_btn, scheduled_date = _open_studio_and_prepare(page, title, start_date, context=context)
+                draft_url, draft_id = _upload_and_fill_details(
+                    page, create_btn, mp4_path, title, description, scheduled_date, publish_hour, context=context,
+                )
+                _wait_for_upload_complete(page, context=context)
+                if not draft_id:
+                    draft_url, draft_id = _read_draft_link(page)
+                _human_wait(page, 600, 1100, context)
+
+            if context:
+                context.progress(94, 'Đã tải xong ở chế độ ẩn. Đang mở cửa sổ YouTube Studio để bạn bấm Lên lịch...')
+            with _launch_persistent(headless=False) as browser:
+                page = browser.pages[0] if browser.pages else browser.new_page()
+                modal_mode = _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour, context=context)
+                if context:
+                    context.progress(95, f'Đã điền sẵn Tiêu đề, Mô tả và lịch {scheduled_date} {publish_hour}. Hãy kiểm tra và tự bấm nút Lên lịch (Schedule).')
+                return _wait_for_user_schedule(page, title, scheduled_date, draft_url=draft_url, context=context, modal_mode=modal_mode)
+
+        if context:
+            context.progress(85, 'Đang mở Camoufox YouTube Studio kiểm tra lịch và video trùng...')
         with _launch_persistent(headless=False) as browser:
             page = browser.pages[0] if browser.pages else browser.new_page()
-            page.goto('https://studio.youtube.com', wait_until='domcontentloaded', timeout=45_000)
-            _human_wait(page, 1300, 2400, context)
-            _human_idle_drift(page, context)
-            if 'accounts.google.com' in page.url:
-                raise RuntimeError('Chưa đăng nhập YouTube Studio. Hãy bấm "Đăng nhập YouTube Studio" trước.')
-            create_btn = page.locator('#create-icon, ytcp-button#create-icon, [aria-label*="Create" i], [aria-label*="Tạo" i]').first
-            create_btn.wait_for(state='visible', timeout=25_000)
-
-            studio_taken = set()
-            studio_titles = set()
-            try:
-                content_nav = page.locator('#menu-item-1, a[href*="/videos"]').first
-                if content_nav.count() and content_nav.is_visible():
-                    _human_move_and_click(page, content_nav, timeout=10_000, context=context)
-                    _human_wait(page, 1400, 2400, context)
-                studio_taken, studio_titles, _ = _read_studio_state(page, include_tabs=True, context=context)
-            except Exception:
-                pass
-
-            if _strip_tags(title) and _strip_tags(title) in studio_titles:
-                raise ValueError(f'Video "{title}" đã có sẵn trên kênh YouTube Studio. Hệ thống chặn đăng trùng.')
-
-            scheduled_date = next_available_slot(start_date, extra_taken=studio_taken)
-
-            _human_move_and_click(page, create_btn, timeout=15_000, context=context)
-            _human_wait(page, 450, 950, context)
-            upload_item = page.locator('#text-item-0, tp-yt-paper-item:has-text("Upload"), tp-yt-paper-item:has-text("Tải video")').first
-            _human_move_and_click(page, upload_item, timeout=15_000, context=context)
-            _human_wait(page, 500, 1000, context)
-            file_input = page.locator('input[type="file"]').first
-            file_input.set_input_files(str(Path(mp4_path).resolve()))
-            if context:
-                context.progress(90, f'Đang tải video và nhập liệu tự nhiên cho lịch {scheduled_date} {publish_hour}')
-
-            title_box = page.locator('ytcp-video-title #textbox').first
-            title_box.wait_for(state='visible', timeout=45_000)
-            # Wait for YouTube Studio to hydrate initial filename ("final") and upload defaults before overwriting.
-            _human_wait(page, 2100, 3200, context)
-            _fill_editable(page, title_box, title[:100], context=context, chunked=False)
-            _human_wait(page, 550, 1150, context)
-            desc_box = page.locator('ytcp-video-description #textbox').first
-            if desc_box.count():
-                _fill_editable(page, desc_box, description[:5000], context=context, chunked=True)
-                _human_wait(page, 550, 1100, context)
-            not_kids = page.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
-            if not_kids.count():
-                _human_scroll(
-                    page,
-                    ['ytcp-uploads-dialog #scrollable-content', 'ytcp-uploads-dialog tp-yt-iron-pages'],
-                    context=context,
-                )
-                _human_move_and_click(page, not_kids, timeout=10_000, context=context)
-                _human_wait(page, 450, 950, context)
-
-            # Re-verify title only if YouTube Studio's late hydration overwrote it.
-            expected_title = re.sub(r'\s+', ' ', title[:100]).strip()
-            current_title = _read_editable(title_box)
-            if current_title != expected_title and expected_title[:20] not in current_title:
-                _fill_editable(page, title_box, title[:100], context=context, chunked=False)
-                _human_wait(page, 400, 800, context)
-
-            _advance_to_visibility(page, context=context)
-            _fill_schedule_fields(page, scheduled_date, publish_hour, context=context)
-
+            create_btn, scheduled_date = _open_studio_and_prepare(page, title, start_date, context=context)
+            draft_url, _ = _upload_and_fill_details(
+                page, create_btn, mp4_path, title, description, scheduled_date, publish_hour, context=context,
+            )
             # Never auto-click #done-button: let the user inspect and click Schedule themselves.
             if context:
                 context.progress(95, f'Đã điền Tiêu đề, Mô tả và lịch {scheduled_date} {publish_hour}. Hãy kiểm tra và tự bấm nút Lên lịch (Schedule) trên YouTube Studio.')
-            closed = False
-            confirmed = False
-            video_url = ''
-            final_date = scheduled_date
-            saw_dialog = False
-            for _ in range(600):
-                if context:
-                    context.check()
-                if page.is_closed():
-                    closed = True
-                    break
-                try:
-                    upload_dialog = page.locator('ytcp-uploads-dialog').first
-                    if upload_dialog.count() and upload_dialog.is_visible():
-                        saw_dialog = True
-                    share_dialog = page.locator('ytcp-video-share-dialog, #share-url').first
-                    if share_dialog.count() and share_dialog.is_visible():
-                        confirmed = True
-                        try:
-                            parsed = parse_studio_dates([share_dialog.inner_text()])
-                            if parsed:
-                                final_date = sorted(parsed)[0]
-                        except Exception:
-                            pass
-                        link = page.locator('a[href*="youtu.be/"], a[href*="youtube.com/watch"]').first
-                        if link.count():
-                            video_url = link.get_attribute('href') or ''
-                        break
-                    if saw_dialog and (not upload_dialog.count() or not upload_dialog.is_visible()):
-                        # Dialog closed: verify in Content list that video is genuinely Scheduled, NOT Draft.
-                        _human_wait(page, 1400, 2000, context)
-                        _, _, rows = _read_studio_state(page, include_tabs=True, context=context)
-                        want = _strip_tags(title)
-                        matched = [r for r in rows if want and want in r['title']]
-                        if matched and any(r['scheduled'] for r in matched):
-                            confirmed = True
-                            sched = next(r for r in matched if r['scheduled'])
-                            if sched['dates']:
-                                final_date = sorted(sched['dates'])[0]
-                        else:
-                            raise Cancelled('Video mới chỉ được lưu ở trạng thái Nháp (Draft), chưa bấm Lên lịch.')
-                        break
-                except Cancelled:
-                    raise
-                except Exception:
-                    pass
-                page.wait_for_timeout(1000)
-            if confirmed:
-                return {'video_url': video_url, 'scheduled_date': final_date}
-            if closed:
-                raise Cancelled('Bạn đã đóng YouTube Studio trước khi bấm Lên lịch.')
-            raise TimeoutError('Hết thời gian chờ bạn bấm nút Lên lịch trên YouTube Studio.')
+            return _wait_for_user_schedule(page, title, scheduled_date, draft_url=draft_url, context=context, modal_mode=True)
     finally:
         _BROWSER_LOCK.release()

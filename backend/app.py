@@ -124,6 +124,7 @@ class AutomationConfig(BaseModel):
     remove_background: bool | None=None
     auto_delete_days: int | None=Field(default=None,ge=0,le=365)
     youtube_publish_hour: str | None=None
+    youtube_headless: bool | None=None
 
 class ApprovePublishBody(BaseModel):
     start_date: str | None=None
@@ -143,7 +144,7 @@ def automation_read():
 @app.put('/api/automation')
 def automation_config(body:AutomationConfig):
     from .automation import configure,snapshot
-    configure(body.folder,body.enabled,remove_background=body.remove_background,auto_delete_days=body.auto_delete_days,youtube_publish_hour=body.youtube_publish_hour)
+    configure(body.folder,body.enabled,remove_background=body.remove_background,auto_delete_days=body.auto_delete_days,youtube_publish_hour=body.youtube_publish_hour,youtube_headless=body.youtube_headless)
     return snapshot()
 
 @app.get('/api/youtube/uploads')
