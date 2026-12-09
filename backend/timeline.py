@@ -101,6 +101,7 @@ class Pause(BaseModel):
 class Plan(BaseModel):
     model_config = ConfigDict(extra='ignore')
     summary: str = ''
+    summary_en: str = ''
     glossary: list[dict[str, str]] = Field(default_factory=list, max_length=300)
     pauses: list[Pause]=Field(default_factory=list,max_length=1000)
     cuts: list[Cut] = Field(default_factory=list, max_length=5000)

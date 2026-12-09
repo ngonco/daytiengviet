@@ -160,6 +160,7 @@ def execute(job):
         cfg=automation.config()
         publish_hour=cfg.get('youtube_publish_hour','19:00')
         scheduled_date=youtube.next_available_slot(request.get('start_date'))
+        project=youtube.ensure_english_summary(project,context=context)
         video_title,video_desc=youtube.build_youtube_metadata(project)
         youtube.check_duplicate(source_hash,export_hash,title=video_title)
         uploaded=youtube.upload_and_schedule(export_path,video_title,video_desc,scheduled_date,publish_hour,context,start_date=request.get('start_date'))

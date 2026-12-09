@@ -13,7 +13,7 @@ from .media import ffmpeg, font_path
 from .store import atomic_json
 from .timeline import keep_spans, map_interval
 
-RENDER_VERSION = 9
+RENDER_VERSION = 10
 
 def dimensions(project, preview=False):
     ratio = project['options']['ratio']

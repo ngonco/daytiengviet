@@ -143,7 +143,7 @@ def transcribe(project, context):
 def analyze(project, transcript, frames, context, edit_request='', old_plan=None):
     duration = project['metadata']['duration']
     folder = context.folder
-    signature = __import__('hashlib').sha256(json.dumps({'version':5,'captions':transcript['captions'],'options':project['options']},sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:16]
+    signature = __import__('hashlib').sha256(json.dumps({'version':6,'captions':transcript['captions'],'options':project['options']},sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:16]
     base_cache = folder / 'analysis' / signature
     if edit_request:
         base_cache = base_cache / ('revision-' + context.job_id)
@@ -158,7 +158,7 @@ def analyze(project, transcript, frames, context, edit_request='', old_plan=None
         # Even a long lesson stays bounded by sampling sentences from the whole transcript.
         caps = transcript['captions']
         sample = caps if len(caps) < 220 else caps[::math.ceil(len(caps)/220)]
-        overview_prompt = 'Tóm tắt toàn bài và quy tắc dựng. JSON: {"summary":"tiếng Việt", "glossary":[{"vi":"từ/cụm", "en":"nghĩa"}], "notes":"dụng ý sư phạm, khoảng nghỉ/lặp cần giữ"}. DATA: ' + json.dumps({'duration': duration, 'style': project['options']['style'], 'ratio': project['options']['ratio'], 'sampled_transcript': sample}, ensure_ascii=False)
+        overview_prompt = 'Tóm tắt toàn bài và quy tắc dựng. JSON: {"summary":"tiếng Việt", "summary_en":"concise English-only summary of the lesson topic, no Vietnamese words", "glossary":[{"vi":"từ/cụm", "en":"nghĩa"}], "notes":"dụng ý sư phạm, khoảng nghỉ/lặp cần giữ"}. DATA: ' + json.dumps({'duration': duration, 'style': project['options']['style'], 'ratio': project['options']['ratio'], 'sampled_transcript': sample}, ensure_ascii=False)
         content = [{'type': 'text', 'text': overview_prompt}]
         use_frames = settings().get('VILAO_VISION_MODE', 'auto') != 'off' and bool(frames)
         if use_frames:
@@ -177,7 +177,7 @@ def analyze(project, transcript, frames, context, edit_request='', old_plan=None
         atomic_json(overview_path, {**overview, '_vision': vision})
     if not vision:
         warnings.append('Vilao đang phân tích bằng lời thoại; khung hình chưa được model chấp nhận hoặc đã tắt trong cấu hình.')
-    plan = {'summary': str(overview.get('summary', '')), 'glossary': overview.get('glossary', []), 'cuts': [], 'captions': [], 'visuals': []}
+    plan = {'summary': str(overview.get('summary', '')), 'summary_en': str(overview.get('summary_en', '')).strip(), 'glossary': overview.get('glossary', []), 'cuts': [], 'captions': [], 'visuals': []}
     # 120-second planning windows keep translation responses well below token limits.
     count = max(1, math.ceil(duration / 120))
     old_plan = old_plan or {}
@@ -240,6 +240,22 @@ Dịch ĐỦ từng cue theo ID, dùng ngữ cảnh toàn câu cho các cụm ng
         from .recut import restore_all_cuts
         plan=restore_all_cuts(plan)
     return validate_plan(plan, duration), warnings, vision
+
+def translate_summary_en(summary_vi, lessons=None, context=None):
+    """Translate a Vietnamese lesson summary into a concise English-only topic summary."""
+    summary_text = str(summary_vi or '').strip()
+    if not summary_text:
+        return ''
+    lessons_en = [str(item.get('en') or '').strip() for item in (lessons or []) if str(item.get('en') or '').strip()]
+    prompt = (
+        'Translate and summarize this Vietnamese lesson topic into concise natural English ONLY '
+        '(do NOT include Vietnamese words or phrases). '
+        'Return JSON: {"summary_en":"concise English topic summary"}. DATA: '
+        + json.dumps({'summary_vi': summary_text, 'lessons_en': lessons_en[:10]}, ensure_ascii=False)
+    )
+    raw, _ = chat([{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': prompt}], context, 400)
+    data = parse_json(raw)
+    return str(data.get('summary_en') or '').strip()
 
 def search_photos(query, context=None, portrait=False, per_page=6, page=1):
     key = settings().get('PEXELS_API_KEY')

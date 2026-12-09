@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from backend import store
-from backend.seo import lesson_title, repaired_title, title, video_filename
+from backend.seo import lesson_title, metadata_args, repaired_title, title, video_filename
 
 
 class ProjectTitlesTests(unittest.TestCase):
@@ -76,6 +76,20 @@ class ProjectTitlesTests(unittest.TestCase):
             self.assertEqual(p['title'], expected['title'])
             self.assertEqual(p['revision'], original['revision'])
             self.assertEqual(p['plan'], original['plan'])
+
+    def test_mp4_metadata_args_use_english_framing(self):
+        p = {'title': 'Xin chào', 'title_mode': 'auto', 'plan': {'summary': 'Chào hỏi', 'lessons': [{'vi': 'Xin chào', 'en': 'Hello'}]}}
+        args = metadata_args(p)
+        joined = ' '.join(args)
+        self.assertIn('title=Learn Vietnamese | Xin chào', joined)
+        self.assertIn('description=Learn Vietnamese: Xin chào. Learn Vietnamese with Vietnamese with Vinh.', joined)
+        self.assertNotIn('Bài học', joined)
+        self.assertNotIn('bài học', joined)
+
+        long_p = {'title': 'x', 'title_mode': 'auto', 'plan': {'summary': '', 'lessons': [{'vi': 'một câu quá dài ' * 15, 'en': 'Long phrase'}]}}
+        long_joined = ' '.join(metadata_args(long_p))
+        self.assertIn('title=Learn Vietnamese | Long phrase', long_joined)
+        self.assertNotIn('Luyện câu tiếng Việt', long_joined)
 
 
 if __name__ == '__main__':

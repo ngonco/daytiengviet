@@ -47,9 +47,51 @@ def parse_studio_dates(texts):
     return found
 
 
+_VI_ONLY_RE = re.compile(r'[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]', re.I)
+
+
+def _is_clean_english_summary(text, summary_vi=''):
+    cleaned = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not cleaned:
+        return False
+    if summary_vi and cleaned.casefold() == re.sub(r'\s+', ' ', str(summary_vi)).strip().casefold():
+        return False
+    return not _VI_ONLY_RE.search(cleaned)
+
+
+def _english_topic_fallback(en_targets):
+    if len(en_targets) == 1:
+        return f'Learn how to say "{en_targets[0]}" in Vietnamese.'
+    if en_targets:
+        return 'Learn Vietnamese phrases: ' + ', '.join(en_targets[:3]) + '.'
+    return 'Vietnamese Language Lesson'
+
+
+def ensure_english_summary(project, context=None):
+    """Ensure plan.summary_en exists for older projects by translating plan.summary once via Vilao."""
+    from .media import Cancelled
+    from . import providers
+    plan = project.get('plan') or {}
+    summary_vi = re.sub(r'\s+', ' ', str(plan.get('summary') or '')).strip()
+    if _is_clean_english_summary(plan.get('summary_en'), summary_vi) or not summary_vi:
+        return project
+    try:
+        translated = providers.translate_summary_en(summary_vi, plan.get('lessons') or [], context=context)
+    except Cancelled:
+        raise
+    except Exception:
+        return project
+    translated = re.sub(r'\s+', ' ', str(translated or '')).strip()
+    if not _is_clean_english_summary(translated, summary_vi):
+        return project
+    updated_plan = {**plan, 'summary_en': translated}
+    if project.get('id'):
+        return store.update(project['id'], plan=updated_plan)
+    return {**project, 'plan': updated_plan}
+
+
 def build_youtube_metadata(project):
-    """Build YouTube title ('Learn vietnamese: <lesson> #learnvietnamese') and lesson description."""
-    from .seo import title as seo_title
+    """Build YouTube title ('Learn vietnamese: <lesson> #learnvietnamese') and English-only lesson description."""
     plan = project.get('plan') or {}
     lessons = plan.get('lessons') or []
     opts = project.get('options') or {}
@@ -71,31 +113,39 @@ def build_youtube_metadata(project):
             else:
                 break
     else:
-        chosen = seo_title(project)
+        chosen = 'Vietnamese Language Lesson'
     if len(chosen) > budget:
         words = chosen[:budget].rsplit(' ', 1)[0].strip()
         chosen = words or chosen[:budget].strip()
     video_title = f'{prefix}{chosen} {tags}'[:100]
 
     lines = []
-    summary = re.sub(r'\s+', ' ', str(plan.get('summary') or '')).strip()
-    if summary:
-        lines.append(f'Topic: {summary}')
-        lines.append('')
+    summary_en = re.sub(r'\s+', ' ', str(plan.get('summary_en') or '')).strip()
+    topic = summary_en if _is_clean_english_summary(summary_en) else _english_topic_fallback(en_targets)
+    lines.append(f'Topic: {topic}')
+    lines.append('')
+
+    phrase_lines = []
     for item in lessons:
         vi = re.sub(r'\s+', ' ', str(item.get('vi') or '')).strip()
         en = re.sub(r'\s+', ' ', str(item.get('en') or '')).strip()
         if vi or en:
-            lines.append(f'- {vi} — {en}' if vi and en else f'- {vi or en}')
+            phrase_lines.append(f'- {vi} — {en}' if vi and en else f'- {vi or en}')
         for ch in item.get('chunks') or []:
             cvi = re.sub(r'\s+', ' ', str(ch.get('vi') or '')).strip()
             cen = re.sub(r'\s+', ' ', str(ch.get('en') or '')).strip()
             if cvi or cen:
-                lines.append(f'  • {cvi}: {cen}')
-    if not lines:
-        lines.append(seo_title(project))
+                phrase_lines.append(f'  • {cvi}: {cen}' if cvi and cen else f'  • {cvi or cen}')
+    if phrase_lines:
+        lines.append('In this lesson:')
+        lines.extend(phrase_lines)
+    else:
+        lines.append('Practice Vietnamese pronunciation and everyday phrases in this lesson.')
+
     lines.append('')
-    desc_tags = '#learnvietnamese #vietnamese #hoctiengviet' + (' #shorts' if is_short else '')
+    lines.append('Practice listening and speaking along with the lesson. Subscribe to Vietnamese with Vinh for daily Vietnamese lessons!')
+    lines.append('')
+    desc_tags = '#learnvietnamese #vietnamese #vietnameselanguage #vietnameselesson' + (' #shorts' if is_short else '')
     lines.append(desc_tags)
     return video_title, '\n'.join(lines)[:5000]
 

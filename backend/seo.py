@@ -81,9 +81,13 @@ def basename(project):
 
 def metadata_args(project):
     lesson = title(project)
-    values = {'title': f'Vietnamese Learn | Bài học: {lesson}',
+    if lesson in {'Luyện câu tiếng Việt', 'Bài học tiếng Việt'}:
+        plan = project.get('plan') or {}
+        en_targets = [_clean(row.get('en')) for row in plan.get('lessons', []) if _clean(row.get('en'))]
+        lesson = en_targets[0] if en_targets else 'Vietnamese Language Lesson'
+    values = {'title': f'Learn Vietnamese | {lesson}',
               'artist': 'Vietnamese with Vinh',
-              'description': f'Vietnamese learn — Bài học tiếng Việt: {lesson}. Learn Vietnamese with Vietnamese with Vinh.',
-              'comment': f'vietnamese learn, learn Vietnamese, bài học tiếng Việt, {lesson}',
+              'description': f'Learn Vietnamese: {lesson}. Learn Vietnamese with Vietnamese with Vinh.',
+              'comment': f'learn vietnamese, vietnamese lesson, vietnamese, {lesson}',
               'genre': 'Education', 'language': 'vie'}
     return [item for key, value in values.items() for item in ('-metadata', f'{key}={value}')]

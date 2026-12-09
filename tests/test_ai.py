@@ -18,11 +18,13 @@ class AiTests(unittest.TestCase):
                 cue={'id':'c0','start':0,'end':2,'vi':'Hello.','original_vi':'Hello.','en':'','locked':False}
                 transcript={'captions':[cue],'words':[]}
                 project={'metadata':{'duration':4},'options':{'ratio':'9:16','style':'energetic','density':1,'cut_strength':'strong'}}
-                replies=[(json.dumps({'summary':'Greeting','glossary':[]}),{}),
+                replies=[(json.dumps({'summary':'Chào hỏi','summary_en':'Vietnamese greetings','glossary':[]}),{}),
                          (json.dumps({'translations':[{'id':'c0','vi':'Xin chào.','en':'Hello.'}],'cuts':[{'start':0,'end':4,'reason':'AI'}],'visuals':[]}),{})]
                 with patch('backend.providers.chat',side_effect=replies),patch('backend.providers.settings',return_value={}):
                     plan,_,_=analyze(project,transcript,[],Context(Path(tmp)),old_plan=old_plan)
                 self.assertEqual(plan['cuts'],(old_plan or {}).get('cuts',[]))
+                self.assertEqual(plan['summary'],'Chào hỏi')
+                self.assertEqual(plan['summary_en'],'Vietnamese greetings')
 
     def test_vision_rejection_and_invalid_json_recover_without_losing_locked_caption(self):
         with TemporaryDirectory() as tmp:

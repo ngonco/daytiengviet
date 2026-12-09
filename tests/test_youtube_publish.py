@@ -60,16 +60,22 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
         p1 = self._make_project('aaaaaaaaaaaaaaaa', datetime.now(timezone.utc).isoformat(), 'a.mp4', 330, 'Xin chào', 'Hello')
         p2 = self._make_project('bbbbbbbbbbbbbbbb', datetime.now(timezone.utc).isoformat(), 'b.mp4', 440, 'Tạm biệt', 'Goodbye')
 
-        j1 = store.job_create(p1['id'], 'approve_publish', {})
-        worker.execute(j1)
-        j2 = store.job_create(p2['id'], 'approve_publish', {})
-        worker.execute(j2)
+        with patch('backend.providers.translate_summary_en', side_effect=['Saying hello in Vietnamese', 'Saying goodbye in Vietnamese']):
+            j1 = store.job_create(p1['id'], 'approve_publish', {})
+            worker.execute(j1)
+            j2 = store.job_create(p2['id'], 'approve_publish', {})
+            worker.execute(j2)
 
         self.assertEqual(len(calls), 2)
         d1 = date.fromisoformat(calls[0]['scheduled_date'])
         d2 = date.fromisoformat(calls[1]['scheduled_date'])
         self.assertEqual((d2 - d1).days, 1)
         self.assertEqual(calls[0]['publish_hour'], '19:00')
+        self.assertIn('Topic: Saying hello in Vietnamese', calls[0]['description'])
+        self.assertNotIn('Topic: Xin chào', calls[0]['description'])
+        saved_p1 = store.read(p1['id'])
+        self.assertEqual(saved_p1['plan']['summary_en'], 'Saying hello in Vietnamese')
+        self.assertEqual(saved_p1['revision'], 1)
 
         # Duplicate upload attempt with same source video must be rejected even on a new project ID.
         p1_dup = self._make_project('cccccccccccccccc', datetime.now(timezone.utc).isoformat(), 'a.mp4')
@@ -116,7 +122,8 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
             'options': {'ratio': '9:16'},
             'metadata': {'width': 1080, 'height': 1920},
             'plan': {
-                'summary': 'Ordering drinks',
+                'summary': 'Gọi đồ uống bằng tiếng Việt',
+                'summary_en': 'Ordering drinks politely in Vietnamese',
                 'lessons': [{
                     'vi': 'Cho tôi nước lọc',
                     'en': 'I would like water',
@@ -126,9 +133,47 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
         }
         title, desc = youtube.build_youtube_metadata(p)
         self.assertEqual(title, 'Learn vietnamese: I would like water #learnvietnamese #shorts')
-        self.assertIn('Cho tôi nước lọc — I would like water', desc)
-        self.assertIn('Cho tôi: I would like', desc)
-        self.assertIn('#learnvietnamese', desc)
+        self.assertIn('Topic: Ordering drinks politely in Vietnamese', desc)
+        self.assertNotIn('Gọi đồ uống bằng tiếng Việt', desc)
+        self.assertIn('In this lesson:', desc)
+        self.assertIn('- Cho tôi nước lọc — I would like water', desc)
+        self.assertIn('  • Cho tôi: I would like', desc)
+        self.assertIn('  • nước lọc: water', desc)
+        self.assertIn('Subscribe to Vietnamese with Vinh', desc)
+        self.assertIn('#learnvietnamese #vietnamese #vietnameselanguage #vietnameselesson #shorts', desc)
+        self.assertNotIn('#hoctiengviet', desc)
+
+        # Without summary_en, Vietnamese summary must never leak into YouTube description.
+        p['plan'].pop('summary_en')
+        _, desc_fallback = youtube.build_youtube_metadata(p)
+        self.assertNotIn('Gọi đồ uống bằng tiếng Việt', desc_fallback)
+        self.assertIn('Topic: Learn how to say "I would like water" in Vietnamese.', desc_fallback)
+
+        # Empty plan fallback stays English for both title and description.
+        empty_title, empty_desc = youtube.build_youtube_metadata({'title': 'Bài học tiếng Việt', 'options': {'ratio': '16:9'}, 'plan': {'summary': 'Giới thiệu'}})
+        self.assertEqual(empty_title, 'Learn vietnamese: Vietnamese Language Lesson #learnvietnamese')
+        self.assertIn('Topic: Vietnamese Language Lesson', empty_desc)
+        self.assertNotIn('Giới thiệu', empty_desc)
+        self.assertNotIn('Bài học tiếng Việt', empty_desc)
+
+    def test_ensure_english_summary_fallback_on_provider_error_and_vi_echo(self):
+        from backend.media import Cancelled
+        from backend.providers import ProviderError
+        p = self._make_project('ffffffffffffffff', datetime.now(timezone.utc).isoformat(), 'f.mp4', 330, 'Cảm ơn nhiều', 'Thank you very much')
+        with patch('backend.providers.translate_summary_en', side_effect=ProviderError('Vilao', 503)):
+            res = youtube.ensure_english_summary(p)
+        self.assertFalse(res['plan'].get('summary_en'))
+        _, desc = youtube.build_youtube_metadata(res)
+        self.assertNotIn('Topic: Cảm ơn nhiều', desc)
+        self.assertIn('Topic: Learn how to say "Thank you very much" in Vietnamese.', desc)
+
+        with patch('backend.providers.translate_summary_en', return_value='Bài học cảm ơn bằng tiếng Việt'):
+            res_vi = youtube.ensure_english_summary(p)
+        self.assertFalse(res_vi['plan'].get('summary_en'))
+
+        with patch('backend.providers.translate_summary_en', side_effect=Cancelled('stop')):
+            with self.assertRaises(Cancelled):
+                youtube.ensure_english_summary(p)
 
     def test_manual_mark_scheduled_and_title_duplicate_protection(self):
         from backend.app import youtube_mark_scheduled, MarkScheduledBody
