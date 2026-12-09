@@ -11,11 +11,14 @@ from .templates import geometry,signature,make_frame,make_lesson_layers,make_pho
 
 LESSON_RENDER_VERSION=12
 
+def _ff_time(value):
+    return f'{max(0.0,float(value)):.6f}'
+
 def _png_stream(input_index,duration,pixel_format='rgba',start_at=0.0,extra=''):
     # Decode a single PNG once and clone in RAM instead of -loop 1 infinite demuxer streams,
     # which can deadlock FFmpeg framesync across many overlay inputs.
-    dur=max(1/30,float(duration))
-    shift=f',setpts=PTS+{start_at}/TB' if start_at else ''
+    dur=_ff_time(max(1/30,float(duration)))
+    shift=f',setpts=PTS+{_ff_time(start_at)}/TB' if start_at else ''
     tail=f',{extra}' if extra else ''
     return f'[{input_index}:v]loop=loop=-1:size=1:start=0,setpts=N/(30*TB),trim=duration={dur},format={pixel_format}{tail}{shift}'
 
@@ -130,14 +133,15 @@ def render_lessons(project,plan,transcript,context,preview=True):
         if chunk.exists() and (cache/'complete.json').exists():continue
         args=[];filters=[]
         for i,piece in enumerate(pieces):
+            pdur=_ff_time(piece['duration'])
             if piece.get('pause'):
                 args+=['-ss',piece['start'],'-t',1/30,'-i',source]
-                filters.append(f'[{i}:v]setpts=PTS-STARTPTS,fps=30,tpad=stop_mode=clone:stop_duration={piece["duration"]},trim=duration={piece["duration"]},setsar=1,format=yuv420p[v{i}]')
-                filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={piece["duration"]},asetpts=PTS-STARTPTS[a{i}]')
+                filters.append(f'[{i}:v]setpts=PTS-STARTPTS,fps=30,tpad=stop_mode=clone:stop_duration={pdur},trim=duration={pdur},setsar=1,format=yuv420p[v{i}]')
+                filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={pdur},asetpts=PTS-STARTPTS[a{i}]')
             else:
                 args+=['-ss',piece['start'],'-t',piece['duration'],'-i',source]
                 filters.append(f'[{i}:v]setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p[v{i}]')
-                filters.append(f'[{i}:a]atrim=duration={piece["duration"]},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=in:d=0.008,afade=t=out:st={max(0,piece["duration"]-.008)}:d=0.008[a{i}]')
+                filters.append(f'[{i}:a]atrim=duration={pdur},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=in:d=0.008,afade=t=out:st={_ff_time(piece["duration"]-.008)}:d=0.008[a{i}]')
         filters.append(''.join(f'[v{i}][a{i}]' for i in range(len(pieces)))+f'concat=n={len(pieces)}:v=1:a=1[raw][audio]')
         filters.append('[raw]'+speaker_filter(project,w,h)+'[actor]')
         next_input=len(pieces)
@@ -150,11 +154,11 @@ def render_lessons(project,plan,transcript,context,preview=True):
                     filters.append(_png_stream(next_input,length)+'[page0]')
                 else:
                     filters.append(_png_stream(next_input,max(1/30,length-a),start_at=a,extra='fade=t=in:st=0:d=0.15:alpha=1')+f'[pagein{j}]')
-                    filters.append(f"[page{j-1}][pagein{j}]overlay=0:0:enable='gte(t,{a})':eof_action=pass[page{j}]")
+                    filters.append(f"[page{j-1}][pagein{j}]overlay=0:0:enable='gte(t,{_ff_time(a)})':eof_action=pass[page{j}]")
                 page_labels.append(f'page{j}');next_input+=1
         else:
             local_slots=[s for s in photo_slots if s['end']>start and s['start']<end]
-            filters.append(f'color=c=0xF7F3EB:s={pw}x{ph}:r=30:d={length},format=rgba[phbase]')
+            filters.append(f'color=c=0xF7F3EB:s={pw}x{ph}:r=30:d={_ff_time(length)},format=rgba[phbase]')
             ph_cur='phbase'
             for k,slot in enumerate(local_slots):
                 sa=max(0,slot['start']-start);sb=min(end,slot['end'])-start
@@ -165,11 +169,12 @@ def render_lessons(project,plan,transcript,context,preview=True):
                 elif kb==1:zp=f"z='1.10-0.10*on/{fn}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
                 elif kb==2:zp=f"z='1.08':x='(iw-iw/zoom)*on/{fn}':y='ih/2-(ih/zoom/2)'"
                 else:zp=f"z='1.08':x='(iw-iw/zoom)*(1-on/{fn})':y='ih/2-(ih/zoom/2)'"
-                fade_expr=f',fade=t=in:st={sa}:d=0.4:alpha=1' if k>0 else ''
-                filters.append(f"[{next_input}:v]zoompan={zp}:d={fn}:s={pw}x{ph}:fps=30,setpts=PTS-STARTPTS+{sa}/TB,format=rgba{fade_expr}[phclip{k}]")
-                filters.append(f"[{ph_cur}][phclip{k}]overlay=0:0:enable='gte(t,{sa})'[ph{k}]")
+                sa_s=_ff_time(sa)
+                fade_expr=f',fade=t=in:st={sa_s}:d=0.4:alpha=1' if k>0 else ''
+                filters.append(f"[{next_input}:v]zoompan={zp}:d={fn}:s={pw}x{ph}:fps=30,setpts=PTS-STARTPTS+{sa_s}/TB,format=rgba{fade_expr}[phclip{k}]")
+                filters.append(f"[{ph_cur}][phclip{k}]overlay=0:0:enable='gte(t,{sa_s})'[ph{k}]")
                 ph_cur=f'ph{k}';next_input+=1
-            filters.append(f'color=c=0xF7F3EB:s={w}x{h}:r=30:d={length},format=rgba[bg0]')
+            filters.append(f'color=c=0xF7F3EB:s={w}x{h}:r=30:d={_ff_time(length)},format=rgba[bg0]')
             filters.append(f'[bg0][{ph_cur}]overlay={px}:{py}:eof_action=pass[bgph]')
             args+=['-i',layer_paths[local_lessons[0]['id']]['base']]
             filters.append(_png_stream(next_input,length)+'[base_s]')
@@ -180,13 +185,13 @@ def render_lessons(project,plan,transcript,context,preview=True):
                 lp=layer_paths[lesson['id']]
                 la=lesson['output_start']-start;lb=min(end,lesson['output_end'])-start
                 sa=max(0,la);ldur=max(1/30,lb-sa)
-                en_expr=f"gte(t,{sa})*lt(t,{lb})"
+                en_expr=f"gte(t,{_ff_time(sa)})*lt(t,{_ff_time(lb)})"
                 for idx_l,(lname,delay) in enumerate([('vi',0.0),('en',0.14),('chunks',0.28)]):
                     if lname not in lp:continue
                     args+=['-i',lp[lname]]
                     if la>=0:
-                        st=la+delay
-                        filters.append(_png_stream(next_input,ldur,start_at=sa,extra=f'fade=t=in:st={delay}:d=0.28:alpha=1')+f'[txt_{j}_{idx_l}]')
+                        st=_ff_time(la+delay)
+                        filters.append(_png_stream(next_input,ldur,start_at=sa,extra=f'fade=t=in:st={_ff_time(delay)}:d=0.28:alpha=1')+f'[txt_{j}_{idx_l}]')
                         filters.append(f"[{cur_page}][txt_{j}_{idx_l}]overlay=x=0:y='round({slide_px}*(1-min(1,max(0,(t-{st})/0.28))))':enable='{en_expr}':eof_action=pass[pg_{j}_{idx_l}]")
                     else:
                         filters.append(_png_stream(next_input,ldur)+f'[txt_{j}_{idx_l}]')
@@ -205,16 +210,17 @@ def render_lessons(project,plan,transcript,context,preview=True):
             a=max(0,caption['output_start']-start);b=min(end,caption['output_end'])-start
             sub_dur=max(1/30,b-a)
             subx,suby=subtitle_position(w,h,tw,th,project['options'])
+            a_s=_ff_time(a);b_s=_ff_time(b)
             if not animate:
                 filters.append(_png_stream(next_input,sub_dur,start_at=a)+f'[subin{j}]')
-                filters.append(f"[{current}][subin{j}]overlay={subx}:{suby}:enable='gte(t,{a})*lt(t,{b})':eof_action=pass[sub{j}]")
+                filters.append(f"[{current}][subin{j}]overlay={subx}:{suby}:enable='gte(t,{a_s})*lt(t,{b_s})':eof_action=pass[sub{j}]")
             else:
                 sub_slide=max(4,round(8*g['scale']))
-                out_st=max(0,sub_dur-0.12)
+                out_st=_ff_time(sub_dur-0.12)
                 filters.append(_png_stream(next_input,sub_dur,start_at=a,extra=f'fade=t=in:st=0:d=0.15:alpha=1,fade=t=out:st={out_st}:d=0.12:alpha=1')+f'[subin{j}]')
-                filters.append(f"[{current}][subin{j}]overlay=x={subx}:y='{suby}+round({sub_slide}*(1-min(1,max(0,(t-{a})/0.15))))':enable='gte(t,{a})*lt(t,{b})':eof_action=pass[sub{j}]")
+                filters.append(f"[{current}][subin{j}]overlay=x={subx}:y='{suby}+round({sub_slide}*(1-min(1,max(0,(t-{a_s})/0.15))))':enable='gte(t,{a_s})*lt(t,{b_s})':eof_action=pass[sub{j}]")
             current=f'sub{j}';next_input+=1
-        ffmpeg(['-filter_complex_threads','1',*args,'-filter_complex',';'.join(filters),'-map',f'[{current}]','-map','[audio]','-t',length,'-c:v','libx264','-preset','veryfast' if preview else 'fast','-crf','25' if preview else '20','-pix_fmt','yuv420p','-c:a','pcm_s16le','-ar','48000',chunk],context)
+        ffmpeg(['-filter_complex_threads','1',*args,'-filter_complex',';'.join(filters),'-map',f'[{current}]','-map','[audio]','-t',_ff_time(length),'-c:v','libx264','-preset','veryfast' if preview else 'fast','-crf','25' if preview else '20','-pix_fmt','yuv420p','-c:a','pcm_s16le','-ar','48000',chunk],context)
         atomic_json(cache/'complete.json',{'duration':length})
     context.progress(96,'Ghép khung bài học và cân âm lượng')
     concat=render_dir/'concat.txt'
@@ -229,9 +235,9 @@ def render_lessons(project,plan,transcript,context,preview=True):
     if project['options'].get('sfx',True):
         sfx=render_dir/'effects.wav';sound_effects(sfx,duration,[l['output_start'] for l in lessons[1:]])
         args+=['-i',sfx];af.append(f'[{n}:a]volume=0.35[fx]');mix.append('fx')
-    af.append(''.join('['+label+']' for label in mix)+f'amix=inputs={len(mix)}:duration=first:normalize=0,alimiter=limit=0.89:level=false'+''.join(f",volume=0:enable='gte(t,{s['output_start']})*lt(t,{s['output_end']})'" for s in spans if s.get('kind')=='pause')+'[aout]')
+    af.append(''.join('['+label+']' for label in mix)+f'amix=inputs={len(mix)}:duration=first:normalize=0,alimiter=limit=0.89:level=false'+''.join(f",volume=0:enable='gte(t,{_ff_time(s['output_start'])})*lt(t,{_ff_time(s['output_end'])})'" for s in spans if s.get('kind')=='pause')+'[aout]')
     temp=render_dir/'assembling.mp4'
-    ffmpeg([*args,'-filter_complex',';'.join(af),'-map','0:v:0','-map','[aout]','-c:v','copy','-c:a','aac','-b:a','192k','-ar','48000','-ac','2','-t',duration,*metadata_args(project),'-movflags','+faststart',temp],context)
+    ffmpeg([*args,'-filter_complex',';'.join(af),'-map','0:v:0','-map','[aout]','-c:v','copy','-c:a','aac','-b:a','192k','-ar','48000','-ac','2','-t',_ff_time(duration),*metadata_args(project),'-movflags','+faststart',temp],context)
     temp.replace(result);write_srt(project,plan,render_dir)
     atomic_json(render_dir/'edit-plan.json',{'plan':plan,'options':project['options'],'source_file':project['source_file'],'time_map':spans})
     atomic_json(render_dir/'credits.json',[{'photographer':a.get('photographer','Bạn cung cấp'),'url':a.get('url',''),'photographer_url':a.get('photographer_url','')} for key,a in project.get('assets',{}).items() if key in used])

@@ -284,7 +284,7 @@ def render(project, plan, transcript, context, preview=True):
                 filters.append(f'[fg{i}]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[f{i}]')
                 filters.append(f'[b{i}][f{i}]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[v{i}]')
             fade=max(0,piece['duration']-.008)
-            filters.append(f'[{i}:a]atrim=duration={piece["duration"]},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=in:d=0.008,afade=t=out:st={fade}:d=0.008[a{i}]')
+            filters.append(f'[{i}:a]atrim=duration={piece["duration"]:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=in:d=0.008,afade=t=out:st={fade:.6f}:d=0.008[a{i}]')
         filters.append(''.join(f'[v{i}][a{i}]' for i in range(len(pieces)))+f'concat=n={len(pieces)}:v=1:a=1[base][audio]')
         current='base'
         # Gentle movement on the teacher, below the amount that would hide gestures.

@@ -85,4 +85,19 @@ class LessonRenderTests(unittest.TestCase):
             data=json.loads(subprocess.run([binary('ffprobe'),'-v','error','-show_format','-of','json',str(output)],check=True,capture_output=True).stdout)
             self.assertAlmostEqual(float(data['format']['duration']),8,delta=.15)
 
+    def test_animated_subtitle_near_120ms_avoids_scientific_notation_fade_error(self):
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp);(folder/'assets').mkdir()
+            Image.new('RGB',(400,300),'#2a8c55').save(folder/'assets/p1.jpg')
+            ffmpeg(['-f','lavfi','-i','testsrc2=size=320x180:rate=30','-f','lavfi','-i','sine=frequency=330:sample_rate=48000','-t','16','-c:v','libx264','-c:a','aac',folder/'source.mp4'])
+            project={'metadata':{'duration':16,'width':320,'height':180},'options':{'ratio':'9:16','layout_mode':'lesson','portrait_layout':'circle','animate_media':True,'photo_interval':5.0,'subtitles':'bilingual','sfx':False},'source_file':'source.mp4','assets':{'p1':{'file':'p1.jpg'}},'revision':1,'frames':[]}
+            # Reproduce sub_dur = 15.08666666666667 - 14.966666666666669 = 0.120000000000001 -> out_st ~ 9.99e-16.
+            captions=[
+                {'id':'c1','start':0.04666666666666597,'end':4.4866666666666655,'vi':'Xin chào','en':'Hello'},
+                {'id':'c2','start':14.966666666666669,'end':15.08666666666667,'vi':'Vâng','en':'Yes'},
+            ]
+            plan={'schema_version':2,'lessons':[{'id':'l','start':0,'end':16,'vi':'Xin chào','en':'Hello','chunks':[],'asset_id':'p1'}],'captions':captions,'cuts':[],'visuals':[]}
+            result=render(project,plan,{},Context(folder),True)
+            self.assertTrue((folder/result['file']).is_file())
+
 if __name__=='__main__':unittest.main()
