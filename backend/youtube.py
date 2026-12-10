@@ -354,8 +354,15 @@ def open_login_session():
     return {'ok': True, 'message': 'Đã mở cửa sổ Camoufox YouTube Studio. Hãy đăng nhập kênh của bạn rồi đóng cửa sổ trình duyệt.'}
 
 
-def _format_studio_date(iso_date):
+def _format_studio_date(iso_date, sample=''):
     d = date.fromisoformat(iso_date)
+    raw = str(sample or '').strip()
+    if re.match(r'^\d{4}-\d{2}-\d{2}$', raw):
+        return iso_date
+    if re.search(r'\bthg\b', raw, re.I):
+        return f'{d.day} thg {d.month}, {d.year}'
+    if re.match(r'^\d{1,2}/\d{1,2}/\d{4}$', raw):
+        return f'{d.day}/{d.month}/{d.year}'
     months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
     return f'{months[d.month - 1]} {d.day}, {d.year}'
 
@@ -399,19 +406,46 @@ def _human_idle_drift(page, context=None):
 
 
 def _human_move_and_click(page, locator, timeout=15_000, context=None):
-    """Scroll into view, hover naturally (Camoufox humanized cursor), pause, and click."""
+    """Scroll into view, move pointer casually (Camoufox humanized cursor), and click with hang fallback."""
+    from .media import Cancelled
     locator.wait_for(state='visible', timeout=timeout)
     try:
-        locator.scroll_into_view_if_needed(timeout=timeout)
+        locator.scroll_into_view_if_needed(timeout=min(timeout, 5000))
     except Exception:
         pass
-    _human_wait(page, 140, 340, context)
+    _human_wait(page, 140, 320, context)
+    box = None
     try:
-        locator.hover(timeout=timeout)
+        box = locator.bounding_box()
+        if box and box['width'] > 2 and box['height'] > 2:
+            cx = box['x'] + box['width'] * random.uniform(0.35, 0.65)
+            cy = box['y'] + box['height'] * random.uniform(0.35, 0.65)
+            page.mouse.move(cx, cy)
+    except Cancelled:
+        raise
     except Exception:
         pass
-    _human_wait(page, 110, 280, context)
-    locator.click(delay=random.randint(45, 130), timeout=timeout)
+    _human_wait(page, 110, 260, context)
+    try:
+        locator.click(delay=random.randint(45, 130), timeout=min(timeout, 8000))
+        return
+    except Cancelled:
+        raise
+    except Exception:
+        pass
+    # Camoufox humanize=1.2 can stall on Playwright hit-test clicks inside scrollable Studio containers.
+    try:
+        box = locator.bounding_box() or box
+        if box and box['width'] > 2 and box['height'] > 2:
+            cx = box['x'] + box['width'] * 0.5
+            cy = box['y'] + box['height'] * 0.5
+            page.mouse.click(cx, cy, delay=random.randint(45, 110))
+            return
+    except Cancelled:
+        raise
+    except Exception:
+        pass
+    locator.evaluate('el => el.click()')
 
 
 def _human_scroll(page, container_selectors, context=None):
@@ -566,76 +600,283 @@ def _fill_editable(page, locator, text, context=None, chunked=False):
     return False
 
 
-def _advance_to_visibility(page, context=None):
-    for _ in range(5):
-        vis = page.locator('ytcp-video-visibility-select, #done-button').first
+def _schedule_button_status(page):
+    """Return (has_schedule_label, is_enabled, button_text) for the visible Schedule/Save action button."""
+    for sel in (
+        'ytcp-uploads-dialog #done-button',
+        '#done-button',
+        'ytcp-video-visibility-edit-popup #save-button',
+        '#save-button',
+    ):
         try:
-            if vis.count() and vis.is_visible():
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                txt = re.sub(r'\s+', ' ', loc.inner_text() or '').strip()
+                aria = re.sub(r'\s+', ' ', loc.get_attribute('aria-label') or '').strip()
+                label = txt or aria
+                is_sched = bool(re.search(r'\bSchedule\b|Lên lịch', label, re.I))
+                disabled = bool(loc.is_disabled())
+                return is_sched, not disabled, label
+        except Exception:
+            continue
+    return False, False, ''
+
+
+def _is_visibility_step_visible(page):
+    for sel in (
+        'ytcp-video-visibility-select',
+        '#second-container-expand-button',
+        '#datepicker-trigger',
+        '#schedule-radio-button',
+    ):
+        try:
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
                 return True
         except Exception:
-            pass
-        next_btn = page.locator('#next-button').first
-        try:
-            next_btn.wait_for(state='visible', timeout=8000)
-            if next_btn.is_disabled():
-                _human_wait(page, 700, 1200, context)
-            _human_move_and_click(page, next_btn, timeout=8000, context=context)
-            _human_wait(page, 900, 1750, context)
-        except Exception:
-            break
+            continue
     return False
 
 
-def _fill_schedule_fields(page, scheduled_date, publish_hour, context=None):
-    _human_scroll(
-        page,
-        ['ytcp-uploads-dialog #scrollable-content', 'ytcp-uploads-dialog tp-yt-iron-pages', 'ytcp-video-visibility-select'],
-        context=context,
-    )
-    _human_wait(page, 300, 650, context)
+def _advance_to_visibility(page, context=None):
+    from .media import Cancelled
+    for _ in range(8):
+        if context:
+            context.check()
+        if _is_visibility_step_visible(page):
+            _human_wait(page, 250, 500, context)
+            return True
+        next_btn = page.locator('#next-button').first
+        try:
+            next_btn.wait_for(state='visible', timeout=8000)
+            wait_deadline = time.monotonic() + 12.0
+            while next_btn.is_disabled() and time.monotonic() < wait_deadline:
+                if context:
+                    context.check()
+                if _is_visibility_step_visible(page):
+                    return True
+                page.wait_for_timeout(400)
+            if _is_visibility_step_visible(page):
+                return True
+            if next_btn.is_disabled():
+                break
+            _human_move_and_click(page, next_btn, timeout=8000, context=context)
+            _human_wait(page, 850, 1550, context)
+        except Cancelled:
+            raise
+        except Exception:
+            if _is_visibility_step_visible(page):
+                return True
+            break
+    # Fallback: click the Visibility stepper badge directly inside the upload wizard if present.
+    for step_sel in (
+        'ytcp-uploads-dialog #step-badge-3',
+        'ytcp-uploads-dialog button[test-id="VISIBILITY"]',
+        'ytcp-uploads-dialog [aria-label*="Visibility" i]',
+        'ytcp-uploads-dialog [aria-label*="Chế độ hiển thị" i]',
+    ):
+        try:
+            step_loc = page.locator(step_sel).first
+            if step_loc.count() and step_loc.is_visible():
+                _human_move_and_click(page, step_loc, timeout=6000, context=context)
+                _human_wait(page, 600, 1100, context)
+                if _is_visibility_step_visible(page):
+                    return True
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+    return _is_visibility_step_visible(page)
 
-    # Click Schedule expand button if datepicker is not visible yet.
+
+def _normalize_time_key(text):
+    cleaned = re.sub(r'[\s\u00a0\u202f]+', ' ', str(text or '')).strip().upper()
+    m = re.match(r'^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$', cleaned)
+    if not m:
+        return ''
+    hh = int(m.group(1))
+    mm = int(m.group(2))
+    ampm = m.group(3)
+    if ampm == 'PM' and hh < 12:
+        hh += 12
+    elif ampm == 'AM' and hh == 12:
+        hh = 0
+    return f'{hh:02d}:{mm:02d}'
+
+
+def _ensure_schedule_expanded(page, context=None):
+    from .media import Cancelled
     date_trigger = page.locator('#datepicker-trigger').first
-    if not (date_trigger.count() and date_trigger.is_visible()):
+    sched_radio = page.locator('#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"]').first
+    for _ in range(3):
+        if context:
+            context.check()
+        date_vis = False
+        try:
+            date_vis = bool(date_trigger.count() and date_trigger.is_visible())
+        except Exception:
+            date_vis = False
+        radio_ok = True
+        try:
+            if sched_radio.count() and sched_radio.is_visible():
+                checked = sched_radio.get_attribute('aria-checked')
+                has_attr = sched_radio.get_attribute('checked') is not None
+                radio_ok = checked == 'true' or has_attr
+                if not radio_ok:
+                    _human_move_and_click(page, sched_radio, timeout=6000, context=context)
+                    _human_wait(page, 450, 850, context)
+                    date_vis = bool(date_trigger.count() and date_trigger.is_visible())
+        except Cancelled:
+            raise
+        except Exception:
+            pass
+        if date_vis and radio_ok:
+            return True
         for selector in (
             '#second-container-expand-button',
             '#schedule-radio-button',
             'tp-yt-paper-radio-button[name="SCHEDULE"]',
+            '#second-container #visibility-title',
+            '#second-container',
         ):
             try:
                 loc = page.locator(selector).first
                 if loc.count() and loc.is_visible():
-                    _human_move_and_click(page, loc, timeout=5000, context=context)
-                    _human_wait(page, 500, 950, context)
-                    if date_trigger.count() and date_trigger.is_visible():
-                        break
+                    _human_move_and_click(page, loc, timeout=7000, context=context)
+                    for _ in range(6):
+                        if context:
+                            context.check()
+                        if date_trigger.count() and date_trigger.is_visible():
+                            return True
+                        page.wait_for_timeout(350)
+            except Cancelled:
+                raise
             except Exception:
                 continue
-
-    # Set date via #datepicker-trigger popup -> ytcp-date-picker input.
+        _human_scroll(
+            page,
+            ['ytcp-uploads-dialog #scrollable-content', 'ytcp-video-visibility-edit-popup #scrollable-content', 'ytcp-video-visibility-select'],
+            context=context,
+        )
     try:
-        if date_trigger.count() and date_trigger.is_visible():
-            _human_move_and_click(page, date_trigger, timeout=5000, context=context)
-            _human_wait(page, 400, 800, context)
-            dp_input = page.locator('ytcp-date-picker input').first
-            dp_input.wait_for(state='visible', timeout=4000)
-            existing = dp_input.input_value()
-            date_str = scheduled_date if re.match(r'^\d{4}-\d{2}-\d{2}$', existing.strip()) else _format_studio_date(scheduled_date)
-            _human_type_input(page, dp_input, date_str, context=context)
-            _human_wait(page, 400, 800, context)
+        return bool(date_trigger.count() and date_trigger.is_visible())
+    except Exception:
+        return False
+
+
+def _fill_schedule_fields(page, scheduled_date, publish_hour, context=None):
+    from .media import Cancelled
+    try:
+        page.locator('ytcp-video-visibility-select, #second-container-expand-button, #datepicker-trigger').first.wait_for(
+            state='visible', timeout=8000
+        )
+    except Cancelled:
+        raise
     except Exception:
         pass
 
-    # Set time via #time-of-day-container input.
-    try:
-        time_input = page.locator('#time-of-day-container input, ytcp-form-input-container input[aria-label*="time" i], ytcp-form-input-container input[aria-label*="giờ" i]').first
-        if time_input.count() and time_input.is_visible():
-            existing_time = time_input.input_value()
-            time_str = _format_studio_time(publish_hour, existing_time)
-            _human_type_input(page, time_input, time_str, context=context)
-            _human_wait(page, 350, 700, context)
-    except Exception:
-        pass
+    _human_scroll(
+        page,
+        ['ytcp-uploads-dialog #scrollable-content', 'ytcp-uploads-dialog tp-yt-iron-pages', 'ytcp-video-visibility-edit-popup #scrollable-content', 'ytcp-video-visibility-select'],
+        context=context,
+    )
+    _human_wait(page, 250, 550, context)
+
+    schedule_selected = _ensure_schedule_expanded(page, context=context)
+
+    date_trigger = page.locator('#datepicker-trigger').first
+    date_ok = False
+    for _ in range(2):
+        if not schedule_selected:
+            break
+        try:
+            if date_trigger.count() and date_trigger.is_visible():
+                _human_move_and_click(page, date_trigger, timeout=7000, context=context)
+                _human_wait(page, 350, 700, context)
+                dp_input = page.locator('ytcp-date-picker input').first
+                dp_input.wait_for(state='visible', timeout=6000)
+                existing = dp_input.input_value()
+                date_str = _format_studio_date(scheduled_date, existing)
+                _human_type_input(page, dp_input, date_str, context=context)
+                _human_wait(page, 450, 850, context)
+                if dp_input.is_visible():
+                    page.keyboard.press('Enter')
+                    _human_wait(page, 300, 600, context)
+                if dp_input.is_visible():
+                    page.keyboard.press('Escape')
+                    _human_wait(page, 250, 450, context)
+                trigger_dates = parse_studio_dates([date_trigger.inner_text() or ''])
+                if scheduled_date in trigger_dates:
+                    date_ok = True
+                    break
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+
+    time_ok = False
+    want_time_key = _normalize_time_key(publish_hour)
+    time_input = page.locator('#time-of-day-container input, ytcp-form-input-container input[aria-label*="time" i], ytcp-form-input-container input[aria-label*="giờ" i]').first
+    for _ in range(2):
+        if not schedule_selected:
+            break
+        try:
+            if time_input.count() and time_input.is_visible():
+                existing_time = time_input.input_value()
+                if not existing_time:
+                    try:
+                        if str(page.locator('html').get_attribute('lang') or '').lower().startswith('en'):
+                            existing_time = '12:00 AM'
+                    except Exception:
+                        pass
+                time_str = _format_studio_time(publish_hour, existing_time)
+                _human_type_input(page, time_input, time_str, context=context)
+                _human_wait(page, 350, 700, context)
+                cur_key = _normalize_time_key(time_input.input_value())
+                if want_time_key and cur_key == want_time_key:
+                    time_ok = True
+                    break
+                # Try picking from open time dropdown if typing did not commit.
+                menu_items = page.locator('tp-yt-paper-listbox tp-yt-paper-item')
+                for idx in range(menu_items.count()):
+                    item = menu_items.nth(idx)
+                    try:
+                        if _normalize_time_key(item.inner_text()) == want_time_key:
+                            _human_move_and_click(page, item, timeout=4000, context=context)
+                            _human_wait(page, 300, 600, context)
+                            break
+                    except Cancelled:
+                        raise
+                    except Exception:
+                        continue
+                cur_key = _normalize_time_key(time_input.input_value())
+                if want_time_key and cur_key == want_time_key:
+                    time_ok = True
+                    break
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+
+    # Scroll action button into view so the Schedule button is immediately visible to the user.
+    for btn_sel in ('ytcp-uploads-dialog #done-button', '#done-button', 'ytcp-video-visibility-edit-popup #save-button', '#save-button'):
+        try:
+            btn = page.locator(btn_sel).first
+            if btn.count() and btn.is_visible():
+                btn.scroll_into_view_if_needed(timeout=3000)
+                break
+        except Exception:
+            continue
+
+    btn_ready, btn_enabled, btn_text = _schedule_button_status(page)
+    return {
+        'schedule_selected': schedule_selected,
+        'date_ok': date_ok,
+        'time_ok': time_ok,
+        'button_ready': btn_ready,
+        'button_enabled': btn_enabled,
+        'button_text': btn_text,
+    }
 
 
 def _extract_video_id(url):
@@ -789,32 +1030,66 @@ def _upload_and_fill_details(page, create_btn, mp4_path, title, description, sch
     return draft_url, draft_id
 
 
-def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour, context=None):
+def _wait_content_rows(page, context=None, timeout_seconds=6.0):
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if context:
+            context.check()
+        try:
+            rows = page.locator('ytcp-video-row')
+            if rows.count() > 0:
+                return rows.count()
+            empty = page.locator('ytcp-empty-state, [class*="empty-state"]').first
+            if empty.count() and empty.is_visible():
+                return 0
+        except Exception:
+            pass
+        page.wait_for_timeout(350)
+    try:
+        return page.locator('ytcp-video-row').count()
+    except Exception:
+        return 0
+
+
+def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour, context=None, draft_url=''):
     """Open the already-uploaded Draft in visible YouTube Studio and ready the Schedule screen."""
+    from .media import Cancelled
     page.goto('https://studio.youtube.com', wait_until='domcontentloaded', timeout=45_000)
     _human_wait(page, 1200, 2000, context)
     if 'accounts.google.com' in page.url:
         raise RuntimeError('Chưa đăng nhập YouTube Studio. Hãy bấm "Đăng nhập YouTube Studio" trước.')
 
     opened_modal = False
+    opened_vis_popup = False
     try:
         content_nav = page.locator('#menu-item-1, a[href*="/videos"]').first
-        if content_nav.count() and content_nav.is_visible():
-            _human_move_and_click(page, content_nav, timeout=10_000, context=context)
-            _human_wait(page, 1200, 2000, context)
+        content_nav.wait_for(state='visible', timeout=15_000)
+        _human_move_and_click(page, content_nav, timeout=10_000, context=context)
+        _wait_content_rows(page, context=context, timeout_seconds=6.0)
         want_title = _strip_tags(title)
+        is_short = '#shorts' in str(title or '').lower() or '/shorts/' in str(draft_url or '').lower()
         tab_selectors = (
-            'tp-yt-paper-tab:has-text("Videos")',
-            'tp-yt-paper-tab:has-text("Shorts")',
-            'tp-yt-paper-tab:has-text("Video ngắn")',
+            (
+                'tp-yt-paper-tab:has-text("Shorts")',
+                'tp-yt-paper-tab:has-text("Video ngắn")',
+                'tp-yt-paper-tab:has-text("Videos")',
+            )
+            if is_short
+            else (
+                'tp-yt-paper-tab:has-text("Videos")',
+                'tp-yt-paper-tab:has-text("Shorts")',
+                'tp-yt-paper-tab:has-text("Video ngắn")',
+            )
         )
+        matched_row = None
         for tab_sel in (None, *tab_selectors):
             if tab_sel is not None:
                 tab = page.locator(tab_sel).first
                 if not (tab.count() and tab.is_visible()):
                     continue
                 _human_move_and_click(page, tab, timeout=8000, context=context)
-                _human_wait(page, 1000, 1700, context)
+                _human_wait(page, 700, 1200, context)
+                _wait_content_rows(page, context=context, timeout_seconds=6.0)
             rows = page.locator('ytcp-video-row')
             row_count = rows.count()
             for idx in range(row_count):
@@ -824,19 +1099,33 @@ def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour
                 except Exception:
                     continue
                 has_id = bool(draft_id and row.locator(f'a[href*="{draft_id}"]').count())
-                has_title = bool(want_title and want_title in _strip_tags(row_text) and re.search(r'\bDraft\b|Bản nháp', row_text, re.I))
+                norm_row = _strip_tags(row_text)
+                is_draft_row = bool(re.search(r'\bDraft\b|Bản nháp', row_text, re.I))
+                has_title = bool(
+                    want_title
+                    and is_draft_row
+                    and (want_title in norm_row or (len(want_title) > 24 and want_title[:24] in norm_row))
+                )
                 if not (has_id or has_title):
                     continue
+                matched_row = row
                 try:
-                    row.hover(timeout=5000)
-                    _human_wait(page, 200, 400, context)
+                    row.scroll_into_view_if_needed(timeout=4000)
+                    box = row.bounding_box()
+                    if box and box['width'] > 20 and box['height'] > 10:
+                        page.mouse.move(box['x'] + box['width'] * 0.35, box['y'] + box['height'] * 0.5)
+                        _human_wait(page, 250, 450, context)
+                except Cancelled:
+                    raise
                 except Exception:
                     pass
                 for btn_sel in (
                     'ytcp-button:has-text("Edit draft")',
                     'button:has-text("Edit draft")',
+                    '[aria-label*="Edit draft" i]',
                     'ytcp-button:has-text("Chỉnh sửa bản nháp")',
                     'button:has-text("Chỉnh sửa bản nháp")',
+                    '[aria-label*="Chỉnh sửa bản nháp" i]',
                     '#edit-draft-button',
                 ):
                     btn = row.locator(btn_sel).first
@@ -848,10 +1137,22 @@ def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour
                         break
                 if opened_modal:
                     break
-            if opened_modal:
+                # Fallback inside Content row: click visibility cell trigger to open Schedule popup directly.
+                vis_cell = row.locator('.tablecell-visibility').first
+                if vis_cell.count() and vis_cell.is_visible():
+                    trig = vis_cell.locator('ytcp-icon-button, ytcp-dropdown-trigger, .edit-icon, [role="button"], #visibility-text, .icon-text-edit-triangle-wrap').first
+                    target = trig if trig.count() else vis_cell
+                    _human_move_and_click(page, target, timeout=8000, context=context)
+                    page.locator('ytcp-video-visibility-select').first.wait_for(state='visible', timeout=10_000)
+                    opened_vis_popup = True
+                    break
+            if opened_modal or opened_vis_popup:
                 break
+    except Cancelled:
+        raise
     except Exception:
         opened_modal = False
+        opened_vis_popup = False
 
     if opened_modal:
         _human_wait(page, 700, 1200, context)
@@ -859,9 +1160,18 @@ def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour
         _fill_schedule_fields(page, scheduled_date, publish_hour, context=context)
         return True
 
+    if opened_vis_popup:
+        _human_wait(page, 500, 900, context)
+        _fill_schedule_fields(page, scheduled_date, publish_hour, context=context)
+        return False
+
     if draft_id:
         page.goto(f'https://studio.youtube.com/video/{draft_id}/edit', wait_until='domcontentloaded', timeout=45_000)
-        _human_wait(page, 1400, 2200, context)
+        try:
+            page.locator('ytcp-video-title, #visibility-container').first.wait_for(state='visible', timeout=15_000)
+        except Exception:
+            pass
+        _human_wait(page, 700, 1200, context)
         vis_btn = page.locator('#visibility-container, ytcp-video-metadata-visibility, [aria-label*="Visibility" i], [aria-label*="Chế độ hiển thị" i]').first
         if vis_btn.count() and vis_btn.is_visible():
             _human_move_and_click(page, vis_btn, timeout=10_000, context=context)
@@ -872,7 +1182,7 @@ def _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour
     raise RuntimeError('Không mở lại được bản nháp video vừa tải lên YouTube Studio. Hãy tắt chế độ headless để kiểm tra trực tiếp.')
 
 
-def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=None, modal_mode=True):
+def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=None, modal_mode=True, draft_id=''):
     from .media import Cancelled
 
     closed = False
@@ -880,6 +1190,7 @@ def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=N
     video_url = draft_url
     final_date = scheduled_date
     saw_dialog = modal_mode
+    saw_vis_popup = False
     for _ in range(600):
         if context:
             context.check()
@@ -890,6 +1201,9 @@ def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=N
             upload_dialog = page.locator('ytcp-uploads-dialog').first
             if upload_dialog.count() and upload_dialog.is_visible():
                 saw_dialog = True
+            vis_popup = page.locator('ytcp-video-visibility-edit-popup').first
+            if vis_popup.count() and vis_popup.is_visible():
+                saw_vis_popup = True
             share_dialog = page.locator('ytcp-video-share-dialog, #share-url').first
             if share_dialog.count() and share_dialog.is_visible():
                 confirmed = True
@@ -899,7 +1213,7 @@ def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=N
                         final_date = sorted(parsed)[0]
                 except Exception:
                     pass
-                link = page.locator('a[href*="youtu.be/"], a[href*="youtube.com/watch"]').first
+                link = page.locator('a[href*="youtu.be/"], a[href*="youtube.com/watch"], a[href*="youtube.com/shorts/"]').first
                 if link.count():
                     video_url = link.get_attribute('href') or video_url
                 break
@@ -915,12 +1229,24 @@ def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=N
                         if parsed:
                             final_date = sorted(parsed)[0]
                         break
+                if saw_vis_popup and (not vis_popup.count() or not vis_popup.is_visible()):
+                    _human_wait(page, 1200, 1800, context)
+                    _, _, rows = _read_studio_state(page, include_tabs=False, context=context)
+                    want = _strip_tags(title)
+                    matched = [r for r in rows if (want and (want in r['title'] or (len(want) > 24 and want[:24] in r['title'])))]
+                    if matched and any(r['scheduled'] for r in matched):
+                        confirmed = True
+                        sched = next(r for r in matched if r['scheduled'])
+                        if sched['dates']:
+                            final_date = sorted(sched['dates'])[0]
+                        break
+                    saw_vis_popup = False
             if saw_dialog and (not upload_dialog.count() or not upload_dialog.is_visible()):
                 # Dialog closed: verify in Content list that video is genuinely Scheduled, NOT Draft.
                 _human_wait(page, 1400, 2000, context)
                 _, _, rows = _read_studio_state(page, include_tabs=True, context=context)
                 want = _strip_tags(title)
-                matched = [r for r in rows if want and want in r['title']]
+                matched = [r for r in rows if want and (want in r['title'] or (len(want) > 24 and want[:24] in r['title']))]
                 if matched and any(r['scheduled'] for r in matched):
                     confirmed = True
                     sched = next(r for r in matched if r['scheduled'])
@@ -939,6 +1265,25 @@ def _wait_for_user_schedule(page, title, scheduled_date, draft_url='', context=N
     if closed:
         raise Cancelled('Bạn đã đóng YouTube Studio trước khi bấm Lên lịch.')
     raise TimeoutError('Hết thời gian chờ bạn bấm nút Lên lịch trên YouTube Studio.')
+
+
+def _report_ready_progress(page, scheduled_date, publish_hour, context=None, prefix=''):
+    if not context:
+        return
+    btn_ready, _, _ = _schedule_button_status(page)
+    dp = page.locator('#datepicker-trigger').first
+    has_date = False
+    try:
+        if dp.count() and dp.is_visible():
+            has_date = scheduled_date in parse_studio_dates([dp.inner_text() or ''])
+    except Exception:
+        has_date = False
+    if btn_ready and has_date:
+        context.progress(95, f'{prefix}Đã chọn sẵn Lên lịch ({scheduled_date} {publish_hour}) và nút Lên lịch. Hãy kiểm tra và tự bấm nút Lên lịch (Schedule).')
+    elif btn_ready:
+        context.progress(95, f'{prefix}Đã bật nút Lên lịch ({scheduled_date} {publish_hour}). Hãy kiểm tra ngày/giờ rồi bấm nút Lên lịch (Schedule).')
+    else:
+        context.progress(95, f'{prefix}Đã mở YouTube Studio nhưng chưa tự chọn hết mục Lên lịch ({scheduled_date} {publish_hour}). Cửa sổ vẫn đang mở để bạn chọn Lên lịch và bấm xác nhận.')
 
 
 def upload_and_schedule(mp4_path, title, description, scheduled_date, publish_hour='19:00', context=None, start_date=None, headless=True):
@@ -967,28 +1312,27 @@ def upload_and_schedule(mp4_path, title, description, scheduled_date, publish_ho
                 _wait_for_upload_complete(page, context=context)
                 if not draft_id:
                     draft_url, draft_id = _read_draft_link(page)
-                _human_wait(page, 600, 1100, context)
+                # Give Studio a moment to finish saving draft metadata before closing headless session.
+                _human_wait(page, 900, 1500, context)
 
             if context:
                 context.progress(94, 'Đã tải xong ở chế độ ẩn. Đang mở cửa sổ YouTube Studio để bạn bấm Lên lịch...')
             with _launch_persistent(headless=False) as browser:
                 page = browser.pages[0] if browser.pages else browser.new_page()
-                modal_mode = _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour, context=context)
-                if context:
-                    context.progress(95, f'Đã điền sẵn Tiêu đề, Mô tả và lịch {scheduled_date} {publish_hour}. Hãy kiểm tra và tự bấm nút Lên lịch (Schedule).')
-                return _wait_for_user_schedule(page, title, scheduled_date, draft_url=draft_url, context=context, modal_mode=modal_mode)
+                modal_mode = _open_draft_for_schedule(page, draft_id, title, scheduled_date, publish_hour, context=context, draft_url=draft_url)
+                _report_ready_progress(page, scheduled_date, publish_hour, context=context)
+                return _wait_for_user_schedule(page, title, scheduled_date, draft_url=draft_url, context=context, modal_mode=modal_mode, draft_id=draft_id)
 
         if context:
             context.progress(85, 'Đang mở Camoufox YouTube Studio kiểm tra lịch và video trùng...')
         with _launch_persistent(headless=False) as browser:
             page = browser.pages[0] if browser.pages else browser.new_page()
             create_btn, scheduled_date = _open_studio_and_prepare(page, title, start_date, context=context)
-            draft_url, _ = _upload_and_fill_details(
+            draft_url, draft_id = _upload_and_fill_details(
                 page, create_btn, mp4_path, title, description, scheduled_date, publish_hour, context=context,
             )
             # Never auto-click #done-button: let the user inspect and click Schedule themselves.
-            if context:
-                context.progress(95, f'Đã điền Tiêu đề, Mô tả và lịch {scheduled_date} {publish_hour}. Hãy kiểm tra và tự bấm nút Lên lịch (Schedule) trên YouTube Studio.')
-            return _wait_for_user_schedule(page, title, scheduled_date, draft_url=draft_url, context=context, modal_mode=True)
+            _report_ready_progress(page, scheduled_date, publish_hour, context=context)
+            return _wait_for_user_schedule(page, title, scheduled_date, draft_url=draft_url, context=context, modal_mode=True, draft_id=draft_id)
     finally:
         _BROWSER_LOCK.release()

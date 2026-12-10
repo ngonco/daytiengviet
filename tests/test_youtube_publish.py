@@ -311,7 +311,7 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
 
         page = FakePage()
         youtube._human_move_and_click(page, FakeLocator(), context=None)
-        self.assertIn(('hover',), events)
+        self.assertIn(('move', 1), events)
         click_delays = [e[1] for e in events if e[0] == 'click']
         self.assertTrue(click_delays and click_delays[0] >= 45)
 
@@ -450,6 +450,288 @@ class YouTubeAndAutoDeleteTests(unittest.TestCase):
                 youtube.upload_and_schedule('clip.mp4', 'Title', 'Desc', '2026-12-10', '19:00', headless=True)
         self.assertIn('Đăng nhập YouTube Studio', str(ctx.exception))
         self.assertEqual(launched, [True])
+
+    def test_schedule_fields_expansion_advance_and_draft_modal_handoff(self):
+        # 1. Studio date/time helpers handle English, Vietnamese, and narrow NBSP formats.
+        self.assertEqual(youtube._format_studio_date('2026-12-20', 'Dec 15, 2026'), 'Dec 20, 2026')
+        self.assertEqual(youtube._format_studio_date('2026-12-20', '2026-12-15'), '2026-12-20')
+        self.assertEqual(youtube._format_studio_date('2026-12-20', '15 thg 12, 2026'), '20 thg 12, 2026')
+        self.assertEqual(youtube._format_studio_date('2026-12-20', '15/12/2026'), '20/12/2026')
+        self.assertEqual(youtube._normalize_time_key('6:00\u202fAM'), '06:00')
+        self.assertEqual(youtube._normalize_time_key('7:00 PM'), '19:00')
+        self.assertEqual(youtube._normalize_time_key('19:00'), '19:00')
+
+        # 2. Simulate YouTube Studio upload wizard advancing from Details -> Visibility and expanding Schedule.
+        state = {
+            'step': 0,
+            'next_disabled_polls': 2,
+            'schedule_expanded': False,
+            'dp_open': False,
+            'date_text': 'Dec 15, 2026',
+            'time_text': '6:00\u202fAM',
+            'done_text': 'Save',
+            'typed': [],
+            'mouse_clicks': 0,
+        }
+
+        class SimLocator:
+            def __init__(self, sel, root=None):
+                self.sel = sel
+                self.root = root
+            @property
+            def first(self):
+                return self
+            def count(self):
+                if 'ytcp-video-visibility-select' in self.sel:
+                    return 1 if state['step'] >= 3 else 0
+                if self.sel == '#next-button':
+                    return 1 if state['step'] < 3 else 0
+                if self.sel == '#second-container-expand-button':
+                    return 1 if state['step'] >= 3 and not state['schedule_expanded'] else 0
+                if self.sel == '#datepicker-trigger':
+                    return 1 if state['step'] >= 3 and state['schedule_expanded'] else 0
+                if self.sel == 'ytcp-date-picker input':
+                    return 1 if state['dp_open'] else 0
+                if '#time-of-day-container input' in self.sel:
+                    return 1 if state['step'] >= 3 and state['schedule_expanded'] else 0
+                if '#done-button' in self.sel:
+                    return 1 if state['step'] >= 3 else 0
+                if 'html' in self.sel:
+                    return 1
+                return 0
+            def is_visible(self):
+                return self.count() > 0
+            def is_disabled(self):
+                if self.sel == '#next-button' and state['next_disabled_polls'] > 0:
+                    state['next_disabled_polls'] -= 1
+                    return True
+                return False
+            def wait_for(self, **kw):
+                if not self.count():
+                    raise RuntimeError(f'Not visible: {self.sel}')
+            def scroll_into_view_if_needed(self, **kw):
+                pass
+            def bounding_box(self):
+                return {'x': 50, 'y': 50, 'width': 120, 'height': 36}
+            def get_attribute(self, name):
+                if self.sel == 'html' and name == 'lang':
+                    return 'en'
+                return None
+            def inner_text(self):
+                if self.sel == '#datepicker-trigger':
+                    return state['date_text']
+                if '#done-button' in self.sel:
+                    return state['done_text']
+                return ''
+            def input_value(self):
+                if self.sel == 'ytcp-date-picker input':
+                    return state['date_text']
+                if '#time-of-day-container input' in self.sel:
+                    return state['time_text']
+                return ''
+            def click(self, **kw):
+                if self.sel == '#next-button':
+                    state['step'] += 1
+                elif self.sel == '#second-container-expand-button':
+                    state['schedule_expanded'] = True
+                    state['done_text'] = 'Schedule'
+                elif self.sel == '#datepicker-trigger':
+                    state['dp_open'] = True
+                    state['active_input'] = 'date'
+                elif self.sel == 'ytcp-date-picker input':
+                    state['active_input'] = 'date'
+                elif '#time-of-day-container input' in self.sel:
+                    state['active_input'] = 'time'
+            def evaluate(self, script):
+                self.click()
+
+        class SimKeyboard:
+            def press(self, key):
+                if key == 'Backspace':
+                    if state.get('active_input') == 'date':
+                        state['date_text'] = ''
+                    elif state.get('active_input') == 'time':
+                        state['time_text'] = ''
+                elif key == 'Enter' and state.get('active_input') == 'date':
+                    state['dp_open'] = False
+            def type(self, ch, delay=0):
+                state['typed'].append(ch)
+                if state.get('active_input') == 'date':
+                    state['date_text'] += ch
+                elif state.get('active_input') == 'time':
+                    state['time_text'] += ch
+
+        class SimMouse:
+            def move(self, x, y, steps=1):
+                pass
+            def wheel(self, dx, dy):
+                pass
+            def click(self, x, y, delay=0):
+                state['mouse_clicks'] += 1
+
+        class SimPage:
+            viewport_size = {'width': 1280, 'height': 720}
+            keyboard = SimKeyboard()
+            mouse = SimMouse()
+            def wait_for_timeout(self, ms):
+                pass
+            def locator(self, sel):
+                return SimLocator(sel)
+
+        page = SimPage()
+        with patch.object(youtube, '_human_wait'):
+            self.assertTrue(youtube._advance_to_visibility(page))
+            self.assertEqual(state['step'], 3)
+            res = youtube._fill_schedule_fields(page, '2026-12-20', '19:00')
+        self.assertTrue(res['schedule_selected'])
+        self.assertTrue(res['date_ok'])
+        self.assertTrue(res['time_ok'])
+        self.assertTrue(res['button_ready'])
+        self.assertEqual(res['button_text'], 'Schedule')
+        self.assertEqual(state['date_text'], 'Dec 20, 2026')
+        self.assertEqual(state['time_text'], '7:00 PM')
+
+        # 3. _human_move_and_click falls back to mouse.click when locator.click stalls.
+        class StallLocator(SimLocator):
+            def click(self, **kw):
+                raise TimeoutError('Camoufox humanize click stall')
+        state['mouse_clicks'] = 0
+        with patch.object(youtube, '_human_wait'):
+            youtube._human_move_and_click(page, StallLocator('#done-button'))
+        self.assertEqual(state['mouse_clicks'], 1)
+
+    def test_open_draft_prioritizes_shorts_and_falls_back_to_content_visibility_popup(self):
+        events = []
+
+        class DraftRow:
+            def __init__(self, has_edit_btn):
+                self.has_edit_btn = has_edit_btn
+            def inner_text(self):
+                return '0:45\nLearn vietnamese: Hello #shorts\nDraft'
+            def scroll_into_view_if_needed(self, **kw):
+                pass
+            def bounding_box(self):
+                return {'x': 10, 'y': 200, 'width': 800, 'height': 60}
+            def locator(self, sel):
+                parent = self
+                class RowSub:
+                    def __init__(self, s):
+                        self.s = s
+                    @property
+                    def first(self):
+                        return self
+                    def locator(self, sub_sel):
+                        return RowSub(sub_sel)
+                    def count(self):
+                        if 'a[href*="DrAfT99"]' in self.s:
+                            return 1
+                        if 'Edit draft' in self.s or 'Chỉnh sửa bản nháp' in self.s or 'edit-draft-button' in self.s:
+                            return 1 if parent.has_edit_btn else 0
+                        if '.tablecell-visibility' in self.s:
+                            return 1
+                        if 'ytcp-icon-button' in self.s:
+                            return 1
+                        return 0
+                    def is_visible(self):
+                        return self.count() > 0
+                    def wait_for(self, **kw):
+                        pass
+                    def scroll_into_view_if_needed(self, **kw):
+                        pass
+                    def bounding_box(self):
+                        return {'x': 500, 'y': 210, 'width': 80, 'height': 32}
+                    def click(self, **kw):
+                        events.append(('row_click', self.s))
+                return RowSub(sel)
+
+        def run_case(has_edit_btn):
+            events.clear()
+            active_tab = {'name': 'Videos'}
+            class Page:
+                url = 'https://studio.youtube.com'
+                def goto(self, url, **kw):
+                    events.append(('goto', url))
+                def wait_for_timeout(self, ms):
+                    pass
+                def is_closed(self):
+                    return False
+                @property
+                def mouse(self):
+                    class M:
+                        def move(self, x, y, steps=1):
+                            pass
+                    return M()
+                def locator(self, sel):
+                    class Loc:
+                        @property
+                        def first(self):
+                            return self
+                        def count(self):
+                            if sel == 'ytcp-video-row':
+                                return 1 if active_tab['name'] == 'Shorts' else 0
+                            if 'Shorts' in sel or 'Videos' in sel or '#menu-item-1' in sel:
+                                return 1
+                            if sel in ('ytcp-uploads-dialog', 'ytcp-video-visibility-select'):
+                                return 1
+                            return 0
+                        def nth(self, idx):
+                            return DraftRow(has_edit_btn)
+                        def is_visible(self):
+                            return self.count() > 0
+                        def wait_for(self, **kw):
+                            pass
+                        def scroll_into_view_if_needed(self, **kw):
+                            pass
+                        def bounding_box(self):
+                            return {'x': 100, 'y': 40, 'width': 80, 'height': 30}
+                        def click(self, **kw):
+                            events.append(('click', sel))
+                            if 'Shorts' in sel:
+                                active_tab['name'] = 'Shorts'
+                    return Loc()
+
+            p = Page()
+            with patch.object(youtube, '_human_wait'), \
+                 patch.object(youtube, '_advance_to_visibility', return_value=True) as adv, \
+                 patch.object(youtube, '_fill_schedule_fields', return_value={'schedule_selected': True, 'date_ok': True, 'time_ok': True, 'button_ready': True, 'button_text': 'Schedule'}) as fill:
+                modal_mode = youtube._open_draft_for_schedule(p, 'DrAfT99', 'Learn vietnamese: Hello #shorts', '2026-12-20', '19:00', draft_url='https://youtube.com/shorts/DrAfT99')
+            return modal_mode, adv.called, fill.called
+
+        modal_true, adv_called, fill_called = run_case(has_edit_btn=True)
+        self.assertTrue(modal_true)
+        self.assertTrue(adv_called)
+        self.assertTrue(fill_called)
+        # Shorts tab was clicked before Videos because title/draft_url indicates Shorts.
+        tab_clicks = [e[1] for e in events if e[0] == 'click' and ('Shorts' in e[1] or 'Videos' in e[1])]
+        self.assertTrue(tab_clicks and 'Shorts' in tab_clicks[0])
+
+        modal_false, adv_called2, fill_called2 = run_case(has_edit_btn=False)
+        self.assertFalse(modal_false)
+        self.assertFalse(adv_called2)
+        self.assertTrue(fill_called2)
+        self.assertFalse(any(e[0] == 'goto' and '/edit' in e[1] for e in events))
+
+        # Incomplete auto-fill still reports guidance instead of throwing and closing the browser.
+        class WarnCtx:
+            def __init__(self):
+                self.msgs = []
+            def progress(self, pct, msg):
+                self.msgs.append((pct, msg))
+        class IncompletePage:
+            def locator(self, sel):
+                class L:
+                    @property
+                    def first(self):
+                        return self
+                    def count(self):
+                        return 0
+                    def is_visible(self):
+                        return False
+                return L()
+        ctx = WarnCtx()
+        youtube._report_ready_progress(IncompletePage(), '2026-12-20', '19:00', context=ctx)
+        self.assertEqual(len(ctx.msgs), 1)
+        self.assertIn('Cửa sổ vẫn đang mở', ctx.msgs[0][1])
 
 
 if __name__ == '__main__':
